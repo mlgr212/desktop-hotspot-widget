@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
+import math
+import struct
 import sys
+import tempfile
 import threading
 import time
+import wave
 from datetime import datetime
 from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
+from PyQt5.QtMultimedia import QSoundEffect
 
 from autostart import is_autostart_enabled, set_autostart
 from hotspot import HotspotState, get_hotspot_status, is_internet_connected, set_hotspot
-from shutdown_timer import cancel_shutdown, format_remaining, schedule_shutdown
+from shutdown_timer import (
+    abort_system_shutdown,
+    compute_target_datetime,
+    execute_shutdown_now,
+    format_remaining,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -102,6 +113,68 @@ def notify_existing_instance(timeout_ms: int = 400) -> bool:
     sock.waitForBytesWritten(timeout_ms)
     sock.disconnectFromServer()
     return True
+
+
+class SoundPlayer:
+    """使用 QSoundEffect 播放程序合成的短提示音，无需外部音频文件，异步播放不阻塞 UI。"""
+
+    SAMPLE_RATE = 44100
+
+    def __init__(self, enabled: bool = True, volume: float = 0.22) -> None:
+        self.enabled = enabled
+        self._effects: dict[str, QSoundEffect] = {}
+        sound_dir = Path(tempfile.gettempdir()) / "desktop_widget_sounds"
+        try:
+            sound_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            self.enabled = False
+            return
+        for name, notes in {
+            # (频率Hz, 时长ms, 振幅)；tap 清亮短促，confirm 上扬双音，cancel 下坠收尾
+            "tap": [(1046, 48, 0.85)],
+            "confirm": [(784, 55, 0.8), (1175, 85, 0.8)],
+            "cancel": [(740, 55, 0.8), (523, 85, 0.75)],
+        }.items():
+            try:
+                wav_path = sound_dir / f"{name}.wav"
+                if not wav_path.exists():
+                    wav_path.write_bytes(self._build_wav(notes))
+                effect = QSoundEffect()
+                effect.setSource(QtCore.QUrl.fromLocalFile(str(wav_path)))
+                effect.setVolume(volume)
+                self._effects[name] = effect
+            except Exception:
+                pass
+
+    @classmethod
+    def _build_wav(cls, notes: list[tuple[int, int, float]]) -> bytes:
+        samples = bytearray()
+        for freq, duration_ms, amp in notes:
+            count = int(cls.SAMPLE_RATE * duration_ms / 1000)
+            attack = max(1, int(cls.SAMPLE_RATE * 0.004))
+            for i in range(count):
+                env = min(1.0, i / attack) * math.exp(-3.5 * i / max(1, count))
+                value = int(32767 * amp * env * math.sin(2 * math.pi * freq * i / cls.SAMPLE_RATE))
+                samples.extend(struct.pack("<h", value))
+            # 段间 6ms 静音，让双音分隔更清晰
+            samples.extend(b"\x00\x00" * int(cls.SAMPLE_RATE * 0.006))
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(cls.SAMPLE_RATE)
+            wf.writeframes(bytes(samples))
+        return buf.getvalue()
+
+    def play(self, name: str = "tap") -> None:
+        if not self.enabled:
+            return
+        effect = self._effects.get(name)
+        if effect is not None:
+            try:
+                effect.play()
+            except Exception:
+                pass
 
 
 class ToggleSwitch(QtWidgets.QAbstractButton):
@@ -760,6 +833,10 @@ class SettingsPopup(QtWidgets.QWidget):
         self.switch_autostart = ToggleSwitch(False)
         sec_lay.addLayout(self._make_switch_row("开机自启动", self.switch_autostart))
 
+        sec_lay.addWidget(self._make_divider())
+        self.switch_sound = ToggleSwitch(True)
+        sec_lay.addLayout(self._make_switch_row("操作提示音", self.switch_sound))
+
         root.addWidget(sec)
 
         # 操作提示（默认折叠）
@@ -902,6 +979,7 @@ class SignalBridge(QtCore.QObject):
 
     messageSignal = QtCore.pyqtSignal(str)
     stateChangedSignal = QtCore.pyqtSignal()
+    soundSignal = QtCore.pyqtSignal(str)
 
 
 class DesktopWidgetApp:
@@ -930,6 +1008,8 @@ class DesktopWidgetApp:
         self.hotspot_state: HotspotState = "Unknown"
         self.auto_enabled = bool(self.config.get("auto_hotspot", True))
         self.shutdown_target: datetime | None = None
+        # 清理旧版本遗留的系统级关机计划（避免 Windows 弹提醒或意外关机）
+        abort_system_shutdown()
 
         self._hotspot_busy = False
         self._manual_suppressed = False
@@ -938,9 +1018,12 @@ class DesktopWidgetApp:
         self._tray_icon_key: tuple[bool, bool, HotspotState, bool] | None = None
         self._lock = threading.Lock()
 
+        self.sound = SoundPlayer(enabled=bool(self.config.get("sound_enabled", True)))
+
         self.bridge = SignalBridge()
         self.bridge.messageSignal.connect(self._set_message)
         self.bridge.stateChangedSignal.connect(self._sync_ui)
+        self.bridge.soundSignal.connect(self.sound.play)
 
         self.orb = FloatingOrb()
         self.panel = ExpandedPanel()
@@ -974,11 +1057,13 @@ class DesktopWidgetApp:
             "shutdown_hour": 23,
             "shutdown_minute": 30,
             "show_orb": False,
+            "sound_enabled": True,
         }
 
     def _save_config(self) -> None:
         self.config["auto_hotspot"] = self.auto_enabled
         self.config["show_orb"] = self.show_orb
+        self.config["sound_enabled"] = self.sound.enabled
         self.config["circle_x"] = self.orb.x()
         self.config["circle_y"] = self.orb.y()
         self.config["shutdown_hour"] = self.panel.spin_hour.value()
@@ -995,6 +1080,7 @@ class DesktopWidgetApp:
         self.settings_popup.switch_auto.setCheckedSilent(self.auto_enabled)
         self.settings_popup.switch_autostart.setCheckedSilent(is_autostart_enabled())
         self.settings_popup.switch_show_orb.setCheckedSilent(self.show_orb)
+        self.settings_popup.switch_sound.setCheckedSilent(self.sound.enabled)
         try:
             h = int(self.config.get("shutdown_hour", 23))
             m = int(self.config.get("shutdown_minute", 30))
@@ -1018,10 +1104,9 @@ class DesktopWidgetApp:
 
         self.settings_popup.switch_auto.toggled.connect(self._on_auto_toggle)
         self.settings_popup.switch_autostart.toggled.connect(self._on_autostart_toggle)
-        self.settings_popup.switch_show_orb.toggled.connect(
-            lambda checked: self.set_orb_visible(checked, notify=not checked)
-        )
-        self.settings_popup.btn_exit.clicked.connect(self.quit_app)
+        self.settings_popup.switch_sound.toggled.connect(self._on_sound_toggle)
+        self.settings_popup.switch_show_orb.toggled.connect(self._on_show_orb_toggle)
+        self.settings_popup.btn_exit.clicked.connect(self._on_exit_clicked)
 
     def _setup_tray(self) -> None:
         self.tray = QtWidgets.QSystemTrayIcon(self.app)
@@ -1037,12 +1122,16 @@ class DesktopWidgetApp:
         self.tray.show()
 
     def _show_settings_popup(self, global_pos: QtCore.QPoint) -> None:
+        already_visible = self.settings_popup.isVisible()
         if self.is_expanded:
-            self.collapse_panel()
+            self.collapse_panel(play_sound=False)
         self.settings_popup.switch_auto.setCheckedSilent(self.auto_enabled)
         self.settings_popup.switch_show_orb.setCheckedSilent(self.show_orb)
         self.settings_popup.switch_autostart.setCheckedSilent(is_autostart_enabled())
+        self.settings_popup.switch_sound.setCheckedSilent(self.sound.enabled)
         self.settings_popup.show_at(global_pos)
+        if not already_visible:
+            self.sound.play("tap")
 
     def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
         if reason == QtWidgets.QSystemTrayIcon.Trigger:
@@ -1069,13 +1158,6 @@ class DesktopWidgetApp:
             self.orb.raise_()
         else:
             self.orb.hide()
-            if notify and self.tray is not None:
-                self.tray.showMessage(
-                    "桌面组件",
-                    "已隐藏到系统托盘，左键快捷操作，右键打开设置",
-                    QtWidgets.QSystemTrayIcon.NoIcon,
-                    2500,
-                )
 
         if self.is_expanded:
             self._position_panel()
@@ -1139,7 +1221,8 @@ class DesktopWidgetApp:
         else:
             self.expand_panel()
 
-    def expand_panel(self) -> None:
+    def expand_panel(self, play_sound: bool = True) -> None:
+        already_visible = self.is_expanded and self.panel.isVisible()
         if self.settings_popup.isVisible():
             self.settings_popup.hide()
         self.is_expanded = True
@@ -1149,13 +1232,33 @@ class DesktopWidgetApp:
         self.panel.raise_()
         _force_foreground(self.panel)
         self.panel.setFocus()
+        if play_sound and not already_visible:
+            self.sound.play("tap")
         threading.Thread(target=self._poll_hotspot_once, daemon=True).start()
 
-    def collapse_panel(self) -> None:
+    def collapse_panel(self, play_sound: bool = True) -> None:
+        was_visible = self.panel.isVisible()
         self.is_expanded = False
         self.panel.hide()
+        if play_sound and was_visible:
+            self.sound.play("tap")
+
+    def _on_show_orb_toggle(self, checked: bool) -> None:
+        self.sound.play("tap")
+        self.set_orb_visible(checked, notify=not checked)
+
+    def _on_sound_toggle(self, checked: bool) -> None:
+        self.sound.enabled = checked
+        self.sound.play("tap")
+        self.settings_popup.switch_sound.setCheckedSilent(checked)
+        self._save_config()
+
+    def _on_exit_clicked(self) -> None:
+        self.sound.play("cancel")
+        QtCore.QTimer.singleShot(180, self.quit_app)
 
     def _on_auto_toggle(self, checked: bool) -> None:
+        self.sound.play("tap")
         self.auto_enabled = checked
         self.settings_popup.switch_auto.setCheckedSilent(checked)
         self._manual_suppressed = False
@@ -1169,6 +1272,7 @@ class DesktopWidgetApp:
 
     def _on_autostart_toggle(self, checked: bool) -> None:
         ok, msg = set_autostart(checked)
+        self.sound.play("tap" if ok else "cancel")
         if not ok:
             self.settings_popup.switch_autostart.setCheckedSilent(is_autostart_enabled())
         else:
@@ -1179,9 +1283,11 @@ class DesktopWidgetApp:
 
     def _trigger_hotspot(self, enable: bool) -> None:
         if self._hotspot_busy:
+            self.sound.play("cancel")
             self._set_message("热点操作进行中，请稍候...")
             return
 
+        self.sound.play("tap")
         self._manual_suppressed = not enable
 
         def worker() -> None:
@@ -1199,6 +1305,7 @@ class DesktopWidgetApp:
                 self.bridge.messageSignal.emit("热点已关闭（本次联网不再自动开启）")
             else:
                 self.bridge.messageSignal.emit(res.message or ("操作成功" if res.ok else "操作失败"))
+            self.bridge.soundSignal.emit("confirm" if res.ok else "cancel")
             self.bridge.stateChangedSignal.emit()
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1206,19 +1313,28 @@ class DesktopWidgetApp:
     def _on_schedule_shutdown(self) -> None:
         hour = self.panel.spin_hour.value()
         minute = self.panel.spin_min.value()
+        try:
+            target = compute_target_datetime(hour, minute)
+        except ValueError as exc:
+            self.sound.play("cancel")
+            self._set_message(str(exc))
+            return
         self._save_config()
 
-        res = schedule_shutdown(hour, minute)
-        if res.ok and res.target_time is not None:
-            self.shutdown_target = res.target_time
-        self._set_message(res.message)
+        # 仅记录应用内目标时间，不调用 shutdown /t 以免触发 Windows 系统弹窗
+        abort_system_shutdown()
+        self.shutdown_target = target
+        day_label = "今日" if target.date() == datetime.now().date() else "明日"
+        self.sound.play("confirm")
+        self._set_message(f"已设定 {day_label} {target.strftime('%H:%M')} 自动关机（本组件内计时）")
         self._sync_ui()
 
     def _on_cancel_shutdown(self) -> None:
-        res = cancel_shutdown()
-        if res.ok:
-            self.shutdown_target = None
-        self._set_message(res.message)
+        had_target = self.shutdown_target is not None
+        self.shutdown_target = None
+        abort_system_shutdown()
+        self.sound.play("cancel" if had_target else "tap")
+        self._set_message("已取消定时关机" if had_target else "当前没有待执行的定时关机")
         self._sync_ui()
 
     def _poll_hotspot_once(self) -> None:
@@ -1300,6 +1416,8 @@ class DesktopWidgetApp:
         now = datetime.now()
         if self.shutdown_target is not None and self.shutdown_target <= now:
             self.shutdown_target = None
+            self._save_config()
+            execute_shutdown_now()
 
         self.orb.update_state(
             online=self.internet_online,
@@ -1376,7 +1494,7 @@ class DesktopWidgetApp:
     def _handle_ipc_message(self, conn: QtNetwork.QLocalSocket) -> None:
         data = bytes(conn.readAll())
         if b"ACTIVATE" in data:
-            self.expand_panel()
+            self.expand_panel(play_sound=False)
         conn.disconnectFromServer()
 
     def quit_app(self) -> None:

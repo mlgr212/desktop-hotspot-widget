@@ -43,40 +43,20 @@ def _run_shutdown(args: list[str]) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
-def schedule_shutdown(hour: int, minute: int) -> ShutdownResult:
-    """设定系统定时关机（先取消旧计划再设置新时间）。"""
+def abort_system_shutdown() -> None:
+    """静默取消可能存在的系统级关机计划（不弹任何提醒）。"""
     try:
-        target = compute_target_datetime(hour, minute)
-    except ValueError as exc:
-        return ShutdownResult(ok=False, message=str(exc))
-
-    seconds = max(1, int((target - datetime.now()).total_seconds()))
-
-    # 忽略 1116（当前没有待执行的关机任务），避免 1190 冲突
-    _run_shutdown(["/a"])
-    code, out, err = _run_shutdown(["/s", "/t", str(seconds)])
-    if code == 0:
-        day_label = "今日" if target.date() == datetime.now().date() else "明日"
-        return ShutdownResult(
-            ok=True,
-            message=f"已设定 {day_label} {target.strftime('%H:%M')} 自动关机",
-            target_time=target,
-        )
-
-    detail = err or out or f"错误码 {code}"
-    return ShutdownResult(ok=False, message=f"设定关机失败: {detail}")
+        _run_shutdown(["/a"])
+    except Exception:
+        pass
 
 
-def cancel_shutdown() -> ShutdownResult:
-    """取消已设定的系统关机。"""
-    code, out, err = _run_shutdown(["/a"])
-    if code == 0:
-        return ShutdownResult(ok=True, message="已取消定时关机", target_time=None)
-    if code == 1116:
-        return ShutdownResult(ok=True, message="当前没有待执行的定时关机", target_time=None)
-
-    detail = err or out or f"错误码 {code}"
-    return ShutdownResult(ok=False, message=f"取消关机失败: {detail}")
+def execute_shutdown_now() -> None:
+    """立即执行关机（倒计时为 0 秒，不触发 Windows 提前提醒弹窗）。"""
+    try:
+        _run_shutdown(["/s", "/t", "0"])
+    except Exception:
+        pass
 
 
 def format_remaining(target: datetime, now: datetime | None = None) -> str:
