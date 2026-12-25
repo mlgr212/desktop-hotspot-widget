@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import wave
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
@@ -23,8 +23,12 @@ from hotspot import (
     HotspotState,
     NetworkChangeListener,
     get_hotspot_status,
+    get_network_profile_info,
+    get_power_status,
+    is_auto_rule_satisfied,
     is_internet_connected,
     set_hotspot,
+    should_defer_shutdown,
 )
 from shutdown_timer import (
     abort_system_shutdown,
@@ -487,6 +491,7 @@ class ExpandedPanel(QtWidgets.QWidget):
     """极简白色圆角展开面板，随内容自动适应高度。"""
 
     closed = QtCore.pyqtSignal()
+    settingsRequested = QtCore.pyqtSignal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -534,13 +539,23 @@ class ExpandedPanel(QtWidgets.QWidget):
         top_row.addWidget(self.lbl_status)
         top_row.addStretch(1)
 
+        self.btn_settings = QtWidgets.QPushButton("设置 ›")
+        self.btn_settings.setObjectName("TopLinkBtn")
+        self.btn_settings.setFixedHeight(24)
+        self.btn_settings.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_settings.setToolTip("打开设置页面")
+        self.btn_settings.clicked.connect(self.settingsRequested.emit)
+        top_row.addWidget(self.btn_settings)
+
         root_lay.addLayout(top_row)
 
         # === 区块 1：移动热点（快捷操作） ===
         sec_hs = QtWidgets.QFrame()
         sec_hs.setObjectName("Section")
-        hs_lay = QtWidgets.QHBoxLayout(sec_hs)
-        hs_lay.setContentsMargins(10, 10, 10, 10)
+        sec_hs_lay = QtWidgets.QVBoxLayout(sec_hs)
+        sec_hs_lay.setContentsMargins(10, 10, 10, 10)
+        sec_hs_lay.setSpacing(6)
+        hs_lay = QtWidgets.QHBoxLayout()
         hs_lay.setSpacing(8)
 
         self.btn_open_hs = QtWidgets.QPushButton("开启热点")
@@ -554,6 +569,13 @@ class ExpandedPanel(QtWidgets.QWidget):
         self.btn_close_hs.setFixedHeight(34)
         self.btn_close_hs.setCursor(QtCore.Qt.PointingHandCursor)
         hs_lay.addWidget(self.btn_close_hs, 1)
+
+        self.lbl_hs_info = QtWidgets.QLabel("")
+        self.lbl_hs_info.setObjectName("SubHint")
+        self.lbl_hs_info.setWordWrap(True)
+        self.lbl_hs_info.hide()
+        sec_hs_lay.addLayout(hs_lay)
+        sec_hs_lay.addWidget(self.lbl_hs_info)
 
         root_lay.addWidget(sec_hs)
 
@@ -603,13 +625,6 @@ class ExpandedPanel(QtWidgets.QWidget):
         sd_lay.addWidget(self.lbl_shutdown)
 
         root_lay.addWidget(sec_sd)
-
-        # === 底部精简提示（无消息时自动折叠隐藏） ===
-        self.lbl_msg = QtWidgets.QLabel("")
-        self.lbl_msg.setObjectName("FooterMsg")
-        self.lbl_msg.setWordWrap(True)
-        self.lbl_msg.hide()
-        root_lay.addWidget(self.lbl_msg)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         self._was_active = False
@@ -690,10 +705,17 @@ class ExpandedPanel(QtWidgets.QWidget):
                 font-size: 11px;
                 color: #94A3B8;
             }}
-            QLabel#FooterMsg {{
-                font-size: 11px;
+            QPushButton#TopLinkBtn {{
+                background-color: transparent;
                 color: #64748B;
-                padding-left: 2px;
+                border: none;
+                border-radius: 6px;
+                font-size: 12px;
+                padding: 0 4px;
+            }}
+            QPushButton#TopLinkBtn:hover {{
+                color: #2563EB;
+                background-color: #EFF6FF;
             }}
             QPushButton#IconBtn, QPushButton#IconBtnDanger {{
                 background-color: transparent;
@@ -784,6 +806,8 @@ def _force_foreground(widget: QtWidgets.QWidget) -> None:
 class SettingsPopup(QtWidgets.QWidget):
     """右键自定义设置弹出卡片（圆角阴影 + ToggleSwitch，替代原生丑陋 QMenu）。"""
 
+    panelRequested = QtCore.pyqtSignal()
+
     def __init__(self, show_orb_row: bool = True, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowFlags(
@@ -801,7 +825,7 @@ class SettingsPopup(QtWidgets.QWidget):
 
         self.card = QtWidgets.QFrame(self)
         self.card.setObjectName("SettingsCard")
-        self.card.setFixedWidth(226)
+        self.card.setFixedWidth(254)
         outer.addWidget(self.card)
 
         shadow = QtWidgets.QGraphicsDropShadowEffect(self.card)
@@ -814,9 +838,20 @@ class SettingsPopup(QtWidgets.QWidget):
         root.setContentsMargins(12, 11, 12, 11)
         root.setSpacing(8)
 
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.setSpacing(6)
         lbl_title = QtWidgets.QLabel("设置")
         lbl_title.setObjectName("SettingsTitle")
-        root.addWidget(lbl_title)
+        title_row.addWidget(lbl_title)
+        title_row.addStretch(1)
+        self.btn_back_panel = QtWidgets.QPushButton("快捷面板 ›")
+        self.btn_back_panel.setObjectName("TopLinkBtn")
+        self.btn_back_panel.setFixedHeight(24)
+        self.btn_back_panel.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_back_panel.setToolTip("打开左键快捷面板")
+        self.btn_back_panel.clicked.connect(self.panelRequested.emit)
+        title_row.addWidget(self.btn_back_panel)
+        root.addLayout(title_row)
 
         # 设置项卡片
         sec = QtWidgets.QFrame()
@@ -842,8 +877,61 @@ class SettingsPopup(QtWidgets.QWidget):
         sec_lay.addWidget(self._make_divider())
         self.switch_sound = ToggleSwitch(True)
         sec_lay.addLayout(self._make_switch_row("操作提示音", self.switch_sound))
-
         root.addWidget(sec)
+
+        # === 智能策略区块 ===
+        lbl_smart = QtWidgets.QLabel("智能策略")
+        lbl_smart.setObjectName("SettingsTitle")
+        root.addWidget(lbl_smart)
+
+        smart = QtWidgets.QFrame()
+        smart.setObjectName("SettingsSection")
+        smart_lay = QtWidgets.QVBoxLayout(smart)
+        smart_lay.setContentsMargins(12, 9, 12, 9)
+        smart_lay.setSpacing(8)
+
+        rule_lbl = QtWidgets.QLabel("自动开热点网络条件")
+        rule_lbl.setObjectName("SettingsItem")
+        smart_lay.addWidget(rule_lbl)
+        self.combo_rule = QtWidgets.QComboBox()
+        self.combo_rule.addItem("全部网络", "all")
+        self.combo_rule.addItem("仅插网线时", "ethernet_only")
+        self.combo_rule.addItem("仅指定 Wi-Fi", "ssid_list")
+        self.combo_rule.setFixedHeight(28)
+        smart_lay.addWidget(self.combo_rule)
+
+        self.ssid_row = QtWidgets.QWidget()
+        ssid_lay = QtWidgets.QVBoxLayout(self.ssid_row)
+        ssid_lay.setContentsMargins(0, 0, 0, 0)
+        ssid_lay.setSpacing(4)
+        self.edit_ssids = QtWidgets.QLineEdit()
+        self.edit_ssids.setPlaceholderText("Wi-Fi 名称，逗号分隔")
+        self.edit_ssids.setFixedHeight(26)
+        ssid_lay.addWidget(self.edit_ssids)
+        self.edit_exclude = QtWidgets.QLineEdit()
+        self.edit_exclude.setPlaceholderText("排除前缀（如 手机型号）")
+        self.edit_exclude.setFixedHeight(26)
+        ssid_lay.addWidget(self.edit_exclude)
+        self.ssid_row.hide()
+        smart_lay.addWidget(self.ssid_row)
+
+        smart_lay.addWidget(self._make_divider())
+        self.switch_battery = ToggleSwitch(True)
+        smart_lay.addLayout(self._make_switch_row("低电保护 (≤20%关)", self.switch_battery))
+
+        smart_lay.addWidget(self._make_divider())
+        self.switch_idle = ToggleSwitch(True)
+        smart_lay.addLayout(self._make_switch_row("无设备15分钟关", self.switch_idle))
+
+        smart_lay.addWidget(self._make_divider())
+        self.switch_fullscreen = ToggleSwitch(True)
+        smart_lay.addLayout(self._make_switch_row("全屏时暂缓关机", self.switch_fullscreen))
+
+        smart_lay.addWidget(self._make_divider())
+        self.switch_meeting = ToggleSwitch(False)
+        smart_lay.addLayout(self._make_switch_row("会议软件暂缓关机", self.switch_meeting))
+
+        root.addWidget(smart)
 
         # 操作提示（默认折叠）
         self.lbl_hint = QtWidgets.QLabel("")
@@ -945,6 +1033,18 @@ class SettingsPopup(QtWidgets.QWidget):
                 color: #94A3B8;
                 padding-left: 4px;
             }}
+            QPushButton#TopLinkBtn {{
+                background-color: transparent;
+                color: #64748B;
+                border: none;
+                border-radius: 6px;
+                font-size: 12px;
+                padding: 0 4px;
+            }}
+            QPushButton#TopLinkBtn:hover {{
+                color: #2563EB;
+                background-color: #EFF6FF;
+            }}
             QFrame#SettingsSection {{
                 background-color: #F8FAFC;
                 border: 1px solid #F1F5F9;
@@ -962,6 +1062,38 @@ class SettingsPopup(QtWidgets.QWidget):
                 font-size: 11px;
                 color: #64748B;
                 padding-left: 4px;
+            }}
+            QComboBox {{
+                background-color: #FFFFFF;
+                border: 1px solid #CBD5E1;
+                border-radius: 8px;
+                padding: 0 8px;
+                font-size: 12px;
+                color: #0F172A;
+            }}
+            QComboBox:focus {{
+                border: 1px solid #2563EB;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+                width: 24px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                selection-background-color: #EFF6FF;
+                selection-color: #2563EB;
+            }}
+            QLineEdit {{
+                background-color: #FFFFFF;
+                border: 1px solid #E2E8F0;
+                border-radius: 8px;
+                padding: 0 8px;
+                font-size: 12px;
+                color: #0F172A;
+            }}
+            QLineEdit:focus {{
+                border: 1px solid #2563EB;
             }}
             QPushButton#DangerItemBtn {{
                 background-color: #F8FAFC;
@@ -1026,6 +1158,18 @@ class DesktopWidgetApp:
         self._tray_icon_key: tuple[bool, bool, HotspotState, bool] | None = None
         self._lock = threading.Lock()
 
+        # 智能策略运行状态
+        self.hotspot_clients = 0
+        self.hotspot_on_since: datetime | None = None
+        self._hotspot_idle_since: float | None = None
+        self._battery_low_active = False
+        self._last_auto_off_reason = ""
+        self._current_ssid = ""
+        self._is_ethernet = False
+        self._prev_auto_target_online: bool | None = None
+        self._shutdown_defer_count = 0
+        self._shutdown_defer_reason = ""
+
         self.sound = SoundPlayer(enabled=bool(self.config.get("sound_enabled", True)))
 
         self.bridge = SignalBridge()
@@ -1079,6 +1223,10 @@ class DesktopWidgetApp:
         self.config["circle_y"] = self.orb.y()
         self.config["shutdown_hour"] = self.panel.spin_hour.value()
         self.config["shutdown_minute"] = self.panel.spin_min.value()
+        self.config["battery_protect_enabled"] = self.settings_popup.switch_battery.isChecked()
+        self.config["idle_off_enabled"] = self.settings_popup.switch_idle.isChecked()
+        self.config["defer_fullscreen_enabled"] = self.settings_popup.switch_fullscreen.isChecked()
+        self.config["defer_meeting_enabled"] = self.settings_popup.switch_meeting.isChecked()
         try:
             CONFIG_PATH.write_text(
                 json.dumps(self.config, ensure_ascii=False, indent=2),
@@ -1099,6 +1247,48 @@ class DesktopWidgetApp:
             h, m = 23, 30
         self.panel.spin_hour.setValue(max(0, min(23, h)))
         self.panel.spin_min.setValue(max(0, min(59, m)))
+        self._load_smart_controls()
+
+    def _load_smart_controls(self) -> None:
+        c = self.config
+        sp = self.settings_popup
+        mode = c.get("auto_rule_mode", "all")
+        idx = sp.combo_rule.findData(mode)
+        sp.combo_rule.setCurrentIndex(max(0, idx))
+        sp.edit_ssids.setText(", ".join(c.get("auto_ssids", [])))
+        sp.edit_exclude.setText(", ".join(c.get("auto_ssid_exclude", [])))
+        sp.ssid_row.setVisible(mode == "ssid_list")
+        sp.switch_battery.setCheckedSilent(bool(c.get("battery_protect_enabled", True)))
+        sp.switch_idle.setCheckedSilent(bool(c.get("idle_off_enabled", True)))
+        sp.switch_fullscreen.setCheckedSilent(bool(c.get("defer_fullscreen_enabled", True)))
+        sp.switch_meeting.setCheckedSilent(bool(c.get("defer_meeting_enabled", False)))
+
+    @staticmethod
+    def _split_csv(text: str) -> list[str]:
+        return [part.strip() for part in text.replace("，", ",").split(",") if part.strip()]
+
+    def _on_rule_mode_changed(self, index: int) -> None:
+        mode = self.settings_popup.combo_rule.itemData(index) or "all"
+        self.config["auto_rule_mode"] = mode
+        self.settings_popup.ssid_row.setVisible(mode == "ssid_list")
+        self._save_config()
+        self.sound.play("tap")
+        self._prev_auto_target_online = None  # 规则改变后允许立即重判
+        self._wake_event.set()
+
+    def _on_ssid_edit_finished(self) -> None:
+        self.config["auto_ssids"] = self._split_csv(self.settings_popup.edit_ssids.text())
+        self.config["auto_ssid_exclude"] = self._split_csv(self.settings_popup.edit_exclude.text())
+        self._save_config()
+        self.settings_popup.set_hint("自动网络条件已保存")
+        self._prev_auto_target_online = None
+        self._wake_event.set()
+
+    def _on_smart_switch_toggled(self, key: str) -> None:
+        self.sound.play("tap")
+        self._save_config()
+        if key in ("battery_protect_enabled", "idle_off_enabled"):
+            self._wake_event.set()
 
     def _bind_events(self) -> None:
         self.orb.clicked.connect(self.toggle_panel)
@@ -1108,6 +1298,8 @@ class DesktopWidgetApp:
         self.orb.customContextMenuRequested.connect(self._show_context_menu)
 
         self.panel.closed.connect(self.collapse_panel)
+        self.panel.settingsRequested.connect(self._open_settings_from_panel)
+        self.settings_popup.panelRequested.connect(self._open_panel_from_settings)
         self.panel.btn_open_hs.clicked.connect(lambda: self._trigger_hotspot(True))
         self.panel.btn_close_hs.clicked.connect(lambda: self._trigger_hotspot(False))
         self.panel.btn_set_sd.clicked.connect(self._on_schedule_shutdown)
@@ -1118,6 +1310,18 @@ class DesktopWidgetApp:
         self.settings_popup.switch_sound.toggled.connect(self._on_sound_toggle)
         self.settings_popup.switch_show_orb.toggled.connect(self._on_show_orb_toggle)
         self.settings_popup.btn_exit.clicked.connect(self._on_exit_clicked)
+
+        sp = self.settings_popup
+        sp.combo_rule.currentIndexChanged.connect(self._on_rule_mode_changed)
+        sp.edit_ssids.editingFinished.connect(self._on_ssid_edit_finished)
+        sp.edit_exclude.editingFinished.connect(self._on_ssid_edit_finished)
+        for switch, key in (
+            (sp.switch_battery, "battery_protect_enabled"),
+            (sp.switch_idle, "idle_off_enabled"),
+            (sp.switch_fullscreen, "defer_fullscreen_enabled"),
+            (sp.switch_meeting, "defer_meeting_enabled"),
+        ):
+            switch.toggled.connect(lambda _checked, k=key: self._on_smart_switch_toggled(k))
 
     def _setup_tray(self) -> None:
         self.tray = QtWidgets.QSystemTrayIcon(self.app)
@@ -1132,6 +1336,16 @@ class DesktopWidgetApp:
         self.tray.setIcon(build_tray_icon(*init_key))
         self.tray.show()
 
+    def _open_settings_from_panel(self) -> None:
+        # 用当前光标位置（设置按钮处）定位右键卡片，保持一致的空间连贯性
+        pos = QtGui.QCursor.pos()
+        self._show_settings_popup(pos)
+
+    def _open_panel_from_settings(self) -> None:
+        if self.settings_popup.isVisible():
+            self.settings_popup.hide()
+        self.expand_panel(play_sound=True)
+
     def _show_settings_popup(self, global_pos: QtCore.QPoint) -> None:
         already_visible = self.settings_popup.isVisible()
         if self.is_expanded:
@@ -1140,6 +1354,7 @@ class DesktopWidgetApp:
         self.settings_popup.switch_show_orb.setCheckedSilent(self.show_orb)
         self.settings_popup.switch_autostart.setCheckedSilent(is_autostart_enabled())
         self.settings_popup.switch_sound.setCheckedSilent(self.sound.enabled)
+        self._load_smart_controls()
         self.settings_popup.show_at(global_pos)
         if not already_visible:
             self.sound.play("tap")
@@ -1300,6 +1515,11 @@ class DesktopWidgetApp:
 
         self.sound.play("tap")
         self._manual_suppressed = not enable
+        if enable:
+            self._last_auto_off_reason = ""
+            self._hotspot_idle_since = time.monotonic()
+            if self._battery_low_active:
+                self._battery_low_active = False  # 手动开启豁免本次低电抑制
 
         def worker() -> None:
             with self._lock:
@@ -1308,10 +1528,12 @@ class DesktopWidgetApp:
             res = set_hotspot(enable)
             with self._lock:
                 self._hotspot_busy = False
+                prev_state = self.hotspot_state
                 if res.state != "Unknown":
                     self.hotspot_state = res.state
                 elif res.ok:
                     self.hotspot_state = "On" if enable else "Off"
+                self._note_hotspot_state_locked(self.hotspot_state, prev_state)
             if not enable and res.ok and self.auto_enabled and self.internet_online:
                 self.bridge.messageSignal.emit("热点已关闭（本次联网不再自动开启）")
             else:
@@ -1330,6 +1552,8 @@ class DesktopWidgetApp:
             self.sound.play("cancel")
             self._set_message(str(exc))
             return
+        self._shutdown_defer_count = 0
+        self._shutdown_defer_reason = ""
         self._save_config()
 
         # 仅记录应用内目标时间，不调用 shutdown /t 以免触发 Windows 系统弹窗
@@ -1343,6 +1567,8 @@ class DesktopWidgetApp:
     def _on_cancel_shutdown(self) -> None:
         had_target = self.shutdown_target is not None
         self.shutdown_target = None
+        self._shutdown_defer_count = 0
+        self._shutdown_defer_reason = ""
         abort_system_shutdown()
         self.sound.play("cancel" if had_target else "tap")
         self._set_message("已取消定时关机" if had_target else "当前没有待执行的定时关机")
@@ -1354,6 +1580,81 @@ class DesktopWidgetApp:
             return 8.0
         return 45.0
 
+    def _note_hotspot_state_locked(self, state: HotspotState, prev_state: HotspotState) -> None:
+        now_dt = datetime.now()
+        if state == "On" and prev_state != "On":
+            self.hotspot_on_since = now_dt
+        elif state != "On":
+            self.hotspot_on_since = None
+
+    def _update_idle_timer(self, clients: int, state: HotspotState, now_ts: float) -> bool:
+        """更新无设备空闲计时，返回是否已达到超时阈值需要自动关闭。超时分钟数取配置 idle_off_minutes（默认15）。"""
+        if state != "On":
+            self._hotspot_idle_since = None
+            return False
+        if clients > 0:
+            self._hotspot_idle_since = None
+            return False
+        if self._hotspot_idle_since is None:
+            self._hotspot_idle_since = now_ts
+            return False
+        limit_s = float(self.config.get("idle_off_minutes", 15)) * 60.0
+        return (now_ts - self._hotspot_idle_since) >= limit_s
+
+    def _update_battery_guard(self, on_ac: bool, percent: int | None) -> None:
+        """低电保护回差状态更新：≤20% 触发保护，≥30% 或接交流电解除。"""
+        if not self.config.get("battery_protect_enabled", True) or percent is None:
+            self._battery_low_active = False
+            return
+        min_pct = int(self.config.get("battery_min_percent", 20))
+        rec_pct = int(self.config.get("battery_recover_percent", 30))
+        if on_ac or percent >= rec_pct:
+            self._battery_low_active = False
+        elif percent <= min_pct:
+            self._battery_low_active = True
+
+    def _apply_battery_and_idle_policy(self, now_ts: float) -> None:
+        """在轮询后检查低电保护/无设备超时并自动关闭热点（不置手动抑制标志）。"""
+        on_ac, percent = get_power_status()
+        self._update_battery_guard(on_ac, percent)
+
+        with self._lock:
+            state = self.hotspot_state
+            clients = self.hotspot_clients
+            busy = self._hotspot_busy
+
+        idle_timeout = False
+        if self.config.get("idle_off_enabled", True) and not busy:
+            idle_timeout = self._update_idle_timer(clients, state, now_ts)
+        else:
+            self._hotspot_idle_since = None
+
+        reason = ""
+        if state == "On" and not busy:
+            if self.config.get("battery_protect_enabled", True) and not on_ac and percent is not None and percent <= int(self.config.get("battery_min_percent", 20)):
+                reason = f"低电量 {percent}% 已自动关闭热点"
+            elif idle_timeout:
+                mins = int(self.config.get("idle_off_minutes", 15))
+                reason = f"无设备连接超过 {mins} 分钟，已自动关闭热点"
+
+        if not reason:
+            return
+
+        res = set_hotspot(False)
+        with self._lock:
+            prev = self.hotspot_state
+            if res.state != "Unknown":
+                self.hotspot_state = res.state
+            elif res.ok:
+                self.hotspot_state = "Off"
+            self._note_hotspot_state_locked(self.hotspot_state, prev)
+            self._hotspot_idle_since = None
+            self._last_auto_off_reason = reason
+            self._last_hotspot_poll = time.monotonic()
+        self.bridge.messageSignal.emit(reason)
+        self.bridge.soundSignal.emit("tap")
+        self.bridge.stateChangedSignal.emit()
+
     def _poll_hotspot_once(self) -> None:
         with self._lock:
             if self._hotspot_busy or self._poll_busy:
@@ -1361,21 +1662,47 @@ class DesktopWidgetApp:
             self._poll_busy = True
         try:
             res = get_hotspot_status()
+            now_ts = time.monotonic()
             with self._lock:
+                prev = self.hotspot_state
                 if res.state != "Unknown":
                     self.hotspot_state = res.state
-                self._last_hotspot_poll = time.monotonic()
+                if self.hotspot_state == "On":
+                    self.hotspot_clients = max(0, res.clients)
+                else:
+                    self.hotspot_clients = 0
+                self._note_hotspot_state_locked(self.hotspot_state, prev)
+                self._last_hotspot_poll = now_ts
         finally:
             with self._lock:
                 self._poll_busy = False
+        self._apply_battery_and_idle_policy(now_ts)
         self.bridge.stateChangedSignal.emit()
 
     def _monitor_loop(self) -> None:
         prev_online: bool | None = None
+        last_net_info_ts = 0.0
 
         while self.running:
             online = is_internet_connected(timeout=1.0)
             now_ts = time.monotonic()
+
+            # 网络配置（SSID/网线）最多每 5 秒查一次 ctypes 本地信息，网络变化时被 _wake_event 唤醒也会立即查
+            if now_ts - last_net_info_ts >= 5.0 or prev_online is None or online != prev_online:
+                try:
+                    self._current_ssid, self._is_ethernet = get_network_profile_info()
+                except Exception:
+                    pass
+                last_net_info_ts = now_ts
+
+            auto_target_online = is_auto_rule_satisfied(
+                str(self.config.get("auto_rule_mode", "all")),
+                self.config.get("auto_ssids", []),
+                self.config.get("auto_ssid_exclude", []),
+                online,
+                self._current_ssid,
+                self._is_ethernet,
+            )
 
             with self._lock:
                 self.internet_online = online
@@ -1384,8 +1711,14 @@ class DesktopWidgetApp:
 
             if not online:
                 self._manual_suppressed = False
+            # 进入新的“满足自动开启条件的网络”（如从非目标 Wi-Fi 切到白名单 Wi-Fi、或插入网线）时解除手动抑制
+            if auto_target_online and not self._prev_auto_target_online:
+                self._manual_suppressed = False
+                self._last_auto_off_reason = ""
+            self._prev_auto_target_online = auto_target_online
 
             poll_interval = self._hotspot_poll_interval()
+            # 热点开着时最多 15s 刷一次 ClientCount（仅面板展开时），后台保持 45s；电池保护到点独立检查
             need_poll = (
                 prev_online is None
                 or (online != prev_online)
@@ -1394,11 +1727,18 @@ class DesktopWidgetApp:
             if need_poll and not busy:
                 self._poll_hotspot_once()
                 now_ts = time.monotonic()
+            else:
+                # 即便跳过 PowerShell 热点查询，也定期跑本地电池回差检查
+                if now_ts - getattr(self, "_last_batt_check", 0.0) >= 10.0:
+                    on_ac, percent = get_power_status()
+                    self._update_battery_guard(on_ac, percent)
+                    self._last_batt_check = now_ts
 
             if (
-                online
+                auto_target_online
                 and auto_enabled
                 and not self._manual_suppressed
+                and not self._battery_low_active
                 and not busy
                 and self.hotspot_state != "On"
                 and (now_ts - self._last_auto_attempt >= 30.0)
@@ -1406,24 +1746,28 @@ class DesktopWidgetApp:
                 self._last_auto_attempt = now_ts
                 with self._lock:
                     self._hotspot_busy = True
-                self.bridge.messageSignal.emit("已联网，正在自动开启热点...")
+                self.bridge.messageSignal.emit("满足自动条件，正在开启热点...")
                 res = set_hotspot(True)
                 with self._lock:
+                    prev = self.hotspot_state
                     self._hotspot_busy = False
                     if res.state != "Unknown":
                         self.hotspot_state = res.state
                     elif res.ok:
                         self.hotspot_state = "On"
+                    self._note_hotspot_state_locked(self.hotspot_state, prev)
+                    self._last_hotspot_poll = time.monotonic()
+                    if self.hotspot_state == "On":
+                        self._last_auto_off_reason = ""
                 self.bridge.messageSignal.emit(res.message)
-                # 开关操作后状态刚变化，重置热点轮询计时，避免紧接着多查一次 PowerShell
-                self._last_hotspot_poll = time.monotonic()
+                self.bridge.stateChangedSignal.emit()
 
             self.bridge.stateChangedSignal.emit()
             prev_online = online
 
             # 计算下次唤醒时间：取热点轮询到期与（如需自动开启时的）重试到期之间的较小值
             wait_s = max(0.5, poll_interval - (time.monotonic() - self._last_hotspot_poll))
-            if online and auto_enabled and not self._manual_suppressed and self.hotspot_state != "On":
+            if auto_target_online and auto_enabled and not self._manual_suppressed and self.hotspot_state != "On":
                 retry_wait = max(0.5, 30.0 - (time.monotonic() - self._last_auto_attempt))
                 wait_s = min(wait_s, retry_wait)
 
@@ -1431,20 +1775,79 @@ class DesktopWidgetApp:
             self._wake_event.clear()
 
     def _set_message(self, msg: str) -> None:
-        if msg:
-            self.panel.lbl_msg.setText(msg)
-            self.panel.lbl_msg.show()
-        else:
-            self.panel.lbl_msg.hide()
-        if self.is_expanded:
-            self._position_panel()
+        # 底部消息条已移除：状态直接反映在面板状态行、倒计时会自动更新或由音效提示
+        return
+
+    def _check_shutdown_trigger(self, now: datetime) -> None:
+        if self.shutdown_target is None or self.shutdown_target > now:
+            return
+        check_fullscreen = self.settings_popup.switch_fullscreen.isChecked()
+        check_meeting = self.settings_popup.switch_meeting.isChecked()
+        defer, reason = False, ""
+        if check_fullscreen or check_meeting:
+            defer, reason = should_defer_shutdown(
+                check_fullscreen=check_fullscreen,
+                check_meeting=check_meeting,
+                max_defer_count=6,
+                current_count=self._shutdown_defer_count,
+            )
+        if defer:
+            self._shutdown_defer_count += 1
+            self._shutdown_defer_reason = reason
+            self.shutdown_target = now + timedelta(minutes=10)
+            self.sound.play("confirm")
+            msg = f"{reason}，关机已顺延 10 分钟（{self.shutdown_target.strftime('%H:%M')}）"
+            self._set_message(msg)
+            self._save_config()
+            self.bridge.stateChangedSignal.emit()
+            return
+        self.shutdown_target = None
+        self._shutdown_defer_reason = ""
+        self._save_config()
+        execute_shutdown_now()
+
+    @staticmethod
+    def _format_duration(delta_seconds: float) -> str:
+        total_min = max(0, int(delta_seconds // 60))
+        hours, mins = divmod(total_min, 60)
+        if hours > 0:
+            return f"{hours}h {mins:02d}m"
+        return f"{mins}m"
+
+    def _build_hs_info_text(self) -> str:
+        if self.hotspot_state == "On":
+            parts = [f"已连接 {self.hotspot_clients} 台设备" if self.hotspot_clients > 0 else "暂无设备连接"]
+            if self.hotspot_on_since is not None:
+                dur = self._format_duration((datetime.now() - self.hotspot_on_since).total_seconds())
+                parts.append(f"本次已开 {dur}")
+            if self.hotspot_clients == 0 and self.config.get("idle_off_enabled", True):
+                idle_min = int(self.config.get("idle_off_minutes", 15))
+                parts.append(f"{idle_min}m 无设备自动关")
+            return " · ".join(parts)
+        if self._last_auto_off_reason:
+            return self._last_auto_off_reason
+        if self._battery_low_active and self.auto_enabled and self.config.get("battery_protect_enabled", True):
+            return "低电量保护中，暂不自动开热点"
+        if self.internet_online and self.auto_enabled:
+            mode = self.config.get("auto_rule_mode", "all")
+            if not is_auto_rule_satisfied(
+                str(mode),
+                self.config.get("auto_ssids", []),
+                self.config.get("auto_ssid_exclude", []),
+                self.internet_online,
+                self._current_ssid,
+                self._is_ethernet,
+            ):
+                if mode == "ethernet_only":
+                    return "仅插网线时自动开热点（当前未接网线）"
+                return f"当前网络不在自动开启范围"
+        if self._manual_suppressed and self.auto_enabled:
+            return "已手动关闭，本次网络下不再自动开启"
+        return ""
 
     def _sync_ui(self) -> None:
         now = datetime.now()
-        if self.shutdown_target is not None and self.shutdown_target <= now:
-            self.shutdown_target = None
-            self._save_config()
-            execute_shutdown_now()
+        self._check_shutdown_trigger(now)
 
         self.orb.update_state(
             online=self.internet_online,
@@ -1472,12 +1875,21 @@ class DesktopWidgetApp:
             dot_color = "#94A3B8"
         self.panel.dot_net.setStyleSheet(f"color: {dot_color}; font-size: 9px;")
 
+        # 更新热点设备数 / 开启时长 / 策略原因说明
+        hs_info = self._build_hs_info_text()
+        if hs_info:
+            self.panel.lbl_hs_info.setText(hs_info)
+            self.panel.lbl_hs_info.show()
+        else:
+            self.panel.lbl_hs_info.hide()
+
         # 更新关机倒计时
         if self.shutdown_target is not None:
             day_label = "今日" if self.shutdown_target.date() == now.date() else "明日"
             rem = format_remaining(self.shutdown_target, now)
+            defer_note = f"（已顺延 {self._shutdown_defer_count} 次）" if self._shutdown_defer_count else ""
             self.panel.lbl_shutdown.setText(
-                f"将在 {day_label} {self.shutdown_target.strftime('%H:%M')} 关机 · 剩余 {rem}"
+                f"将在 {day_label} {self.shutdown_target.strftime('%H:%M')} 关机{defer_note} · 剩余 {rem}"
             )
             self.panel.lbl_shutdown.setStyleSheet("color: #D97706; font-size: 11px;")
             tooltip = f"{net_text} · {hs_text}\n将在 {day_label} {self.shutdown_target.strftime('%H:%M')} 关机（剩余 {rem}）"
@@ -1497,6 +1909,8 @@ class DesktopWidgetApp:
             if icon_key != self._tray_icon_key:
                 self._tray_icon_key = icon_key
                 self.tray.setIcon(build_tray_icon(*icon_key))
+            if self.hotspot_state == "On" and self.hotspot_clients > 0:
+                tooltip += f"\n热点已连接 {self.hotspot_clients} 台设备"
             self.tray.setToolTip(tooltip)
 
     def _setup_ipc_server(self) -> None:

@@ -54,6 +54,7 @@ class HotspotStatus:
     ok: bool
     state: HotspotState
     message: str = ""
+    clients: int = 0
 
 
 def _run_powershell(script: str, timeout: int = 12) -> tuple[int, str, str]:
@@ -219,6 +220,7 @@ if ($null -eq $p) {
 }
 $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
 Write-Output ('STATE:' + $tm.TetheringOperationalState)
+Write-Output ('CLIENTS:' + $tm.ClientCount)
 """
     try:
         code, out, err = _run_powershell(script, timeout=10)
@@ -230,14 +232,23 @@ Write-Output ('STATE:' + $tm.TetheringOperationalState)
     if code != 0:
         return HotspotStatus(ok=False, state="Unknown", message=_friendly_error(err or out))
 
+    clients = 0
+    raw_state = None
     for line in out.splitlines():
-        if line.startswith("STATE:"):
+        if line.startswith("CLIENTS:"):
+            try:
+                clients = max(0, int(line.split(":", 1)[1].strip()))
+            except ValueError:
+                clients = 0
+        elif line.startswith("STATE:"):
             raw_state = line.split(":", 1)[1].strip()
-            if raw_state == "NO_PROFILE":
-                return HotspotStatus(ok=False, state="Unknown", message="未检测到可用网络配置文件")
-            if raw_state in ("On", "Off", "InTransition"):
-                return HotspotStatus(ok=True, state=raw_state)  # type: ignore[arg-type]
-            return HotspotStatus(ok=True, state="Unknown", message=f"热点状态: {raw_state}")
+
+    if raw_state is not None:
+        if raw_state == "NO_PROFILE":
+            return HotspotStatus(ok=False, state="Unknown", message="未检测到可用网络配置文件")
+        if raw_state in ("On", "Off", "InTransition"):
+            return HotspotStatus(ok=True, state=raw_state, clients=clients)  # type: ignore[arg-type]
+        return HotspotStatus(ok=True, state="Unknown", message=f"热点状态: {raw_state}", clients=clients)
 
     return HotspotStatus(ok=False, state="Unknown", message="未能解析热点状态")
 
@@ -304,3 +315,286 @@ if ($res.AdditionalErrorMessage) {{
 
     detail = parsed.get("ERR") or op_status
     return HotspotStatus(ok=False, state=state, message=f"热点操作未成功: {detail}")
+
+
+# ============================================================================
+# 智能策略底层能力（纯 ctypes 本地调用，单次 <1ms，无子进程）
+# ============================================================================
+
+
+class _SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", wintypes.BYTE),
+        ("BatteryFlag", wintypes.BYTE),
+        ("BatteryLifePercent", wintypes.BYTE),
+        ("SystemStatusFlag", wintypes.BYTE),
+        ("BatteryLifeTime", wintypes.DWORD),
+        ("BatteryFullLifeTime", wintypes.DWORD),
+    ]
+
+
+def parse_power_status(ac_status: int, percent: int, _flag: int) -> tuple[bool, int | None]:
+    """解析电源状态：返回 (是否接交流电, 电量百分比或None)。"""
+    if percent == 255:
+        return True, None
+    on_ac = ac_status != 0  # 0=电池供电，1/255=交流电/未知按供电处理避免误关
+    return on_ac, max(0, min(100, percent))
+
+
+def get_power_status() -> tuple[bool, int | None]:
+    """获取 (是否接通电源, 电量百分比)。台式机或无电池返回 (True, None)。"""
+    sps = _SYSTEM_POWER_STATUS()
+    try:
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            return parse_power_status(sps.ACLineStatus, sps.BatteryLifePercent, sps.BatteryFlag)
+    except Exception:
+        pass
+    return True, None
+
+
+def is_auto_rule_satisfied(
+    mode: str,
+    ssids: list[str],
+    exclude_prefixes: list[str],
+    online: bool,
+    ssid: str | None,
+    is_ethernet: bool,
+) -> bool:
+    """判断当前网络是否满足“联网自动开热点”的规则（黑名单优先）。"""
+    if not online:
+        return False
+    cur = (ssid or "").strip()
+    cur_lower = cur.lower()
+    for prefix in exclude_prefixes:
+        p = (prefix or "").strip().lower()
+        if p and cur_lower.startswith(p):
+            return False
+    if mode == "ethernet_only":
+        return is_ethernet
+    if mode == "ssid_list":
+        if not cur:
+            return False
+        allowed = {s.strip().lower() for s in ssids if (s or "").strip()}
+        return cur_lower in allowed
+    return True  # all
+
+
+class _WLAN_SSID(ctypes.Structure):
+    _fields_ = [("uSSIDLength", wintypes.ULONG), ("ucSSID", ctypes.c_ubyte * 32)]
+
+
+def _get_current_ssid() -> str:
+    """通过 wlanapi 读取当前连接的 Wi-Fi SSID（纯本地，不访问外网）。"""
+    wlan = ctypes.windll.wlanapi
+    h = wintypes.HANDLE()
+    negotiated = wintypes.DWORD()
+    if wlan.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(h)) != 0:
+        return ""
+    plist = ctypes.c_void_p()
+    try:
+        wlan.WlanEnumInterfaces.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        wlan.WlanEnumInterfaces.restype = wintypes.DWORD
+        if wlan.WlanEnumInterfaces(h, None, ctypes.byref(plist)) != 0 or not plist:
+            return ""
+        count = ctypes.cast(plist, ctypes.POINTER(wintypes.DWORD))[0]
+        # WLAN_INTERFACE_INFO: GUID(16) + strInterfaceDescription WCHAR[256](512) + state DWORD(4) = 532
+        for i in range(count):
+            base = plist.value + 8 + i * 532
+            state = ctypes.c_uint32.from_address(base + 528).value
+            if state != 1:  # wlan_interface_state_connected
+                continue
+            size = wintypes.DWORD()
+            pdata = ctypes.c_void_p()
+            wlan.WlanQueryInterface.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+            ]
+            # wlan_intf_opcode_current_connection = 7
+            if wlan.WlanQueryInterface(
+                h, ctypes.c_void_p(base), 7, None, ctypes.byref(size), ctypes.byref(pdata), None
+            ) != 0 or not pdata:
+                continue
+            try:
+                # WLAN_CONNECTION_ATTRIBUTES x64 布局：
+                # isState DWORD@0, wlanConnectionMode DWORD@4, profileName WCHAR[256]@8(512),
+                # wlanAssociationAttributes@520: dot11Ssid(uSSIDLength ULONG@520, ucSSID[32]@524)
+                ssid_len = ctypes.c_uint32.from_address(pdata.value + 520).value
+                raw = ctypes.string_at(pdata.value + 524, min(int(ssid_len), 32))
+                for enc in ("utf-8", "gbk"):
+                    try:
+                        return raw.decode(enc).strip()
+                    except UnicodeDecodeError:
+                        continue
+                return raw.decode("utf-8", "ignore").strip()
+            finally:
+                wlan.WlanFreeMemory(pdata)
+    finally:
+        if plist:
+            wlan.WlanFreeMemory(plist)
+        wlan.WlanCloseHandle(h, None)
+    return ""
+
+
+def _has_ethernet_link() -> bool:
+    """判断是否有处于 Up 状态的有线以太网连接（IfType=6, OperStatus=1）。"""
+    iph = ctypes.windll.iphlpapi
+    size = wintypes.ULONG(0)
+    iph.GetAdaptersAddresses.argtypes = [
+        wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG)
+    ]
+    iph.GetAdaptersAddresses(0, 0x0E, None, None, ctypes.byref(size))
+    if not size.value:
+        return False
+    buf = ctypes.create_string_buffer(size.value)
+    if iph.GetAdaptersAddresses(0, 0x0E, None, buf, ctypes.byref(size)) != 0:
+        return False
+    p = ctypes.cast(buf, ctypes.c_void_p).value
+    while p:
+        # x64 IP_ADAPTER_ADDRESSES: Length@0, IfIndex@4, Next@8, ..., Mtu@96, IfType@100, OperStatus@104
+        if_type = ctypes.c_uint32.from_address(p + 100).value
+        op_status = ctypes.c_uint32.from_address(p + 104).value
+        if if_type == 6 and op_status == 1:
+            return True
+        p = ctypes.c_void_p.from_address(p + 8).value
+    return False
+
+
+def get_network_profile_info() -> tuple[str, bool]:
+    """返回 (当前 Wi-Fi SSID 或空字符串, 是否有有线网络连接)。"""
+    try:
+        ssid = _get_current_ssid()
+    except Exception:
+        ssid = ""
+    try:
+        eth = _has_ethernet_link()
+    except Exception:
+        eth = False
+    return ssid, eth
+
+
+def _is_fullscreen_foreground() -> bool:
+    """判断当前前台窗口是否为独占全屏、演示模式或无边框全屏。"""
+    try:
+        # SHQueryUserNotificationState: 3=RUNNING_D3D_FULL_SCREEN, 4=PRESENTATION_MODE
+        quns = ctypes.c_int(0)
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(quns)) == 0:
+            if quns.value in (3, 4):
+                return True
+    except Exception:
+        pass
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        return False
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+    win_rc = RECT()
+    # 使用 DWM 可视边界避免窗口阴影与 DPI 缩放导致的误差；失败时回退 GetWindowRect
+    got_dwm = False
+    try:
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(hwnd), 9, ctypes.byref(win_rc), ctypes.sizeof(RECT)
+        ) == 0:
+            got_dwm = True
+    except Exception:
+        pass
+    if not got_dwm and not user32.GetWindowRect(hwnd, ctypes.byref(win_rc)):
+        return False
+
+    hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return False
+    m = mi.rcMonitor
+    covers_screen = (
+        abs(win_rc.left - m.left) <= 2
+        and abs(win_rc.top - m.top) <= 2
+        and abs(win_rc.right - m.right) <= 2
+        and abs(win_rc.bottom - m.bottom) <= 2
+    )
+    # IsZoomed 且非无边框全屏的普通最大化窗口底部不会覆盖任务栏区域（DWM边界在rcWork底端）
+    if covers_screen and user32.IsZoomed(hwnd):
+        # 最大化窗口若带任务栏，其 rcWork.bottom < rcMonitor.bottom；只有真正顶满全屏才算
+        return m.bottom - mi.rcWork.bottom <= 2 and covers_screen
+    return covers_screen
+
+
+_MEETING_PROCESS_NAMES = {
+    "wemeetapp.exe",   # 腾讯会议
+    "zoom.exe",        # Zoom
+    "teams.exe",       # Microsoft Teams
+    "ms-teams.exe",    # 新版 Teams
+    "dingtalk.exe",    # 钉钉
+    "feishu.exe",      # 飞书
+    "skype.exe",       # Skype
+}
+
+
+def _is_meeting_process_running() -> str | None:
+    """通过 Toolhelp32 快照查找正在运行的会议软件进程名（纯本地，无子进程）。"""
+    krnl = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    krnl.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = krnl.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    INVALID_HANDLE = ctypes.c_void_p(-1).value
+    if not snap or snap == INVALID_HANDLE:
+        return None
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        krnl.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        krnl.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        ok = krnl.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if pe.szExeFile.lower() in _MEETING_PROCESS_NAMES:
+                return pe.szExeFile
+            ok = krnl.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        krnl.CloseHandle(snap)
+    return None
+
+
+def should_defer_shutdown(
+    check_fullscreen: bool = True,
+    check_meeting: bool = False,
+    max_defer_count: int = 6,
+    current_count: int = 0,
+) -> tuple[bool, str]:
+    """判断到点时是否暂缓关机。返回 (是否暂缓, 原因)。超过最大顺延次数不再暂缓。"""
+    if current_count >= max_defer_count:
+        return False, ""
+    if check_fullscreen and _is_fullscreen_foreground():
+        return True, "检测到全屏应用/游戏"
+    if check_meeting:
+        name = _is_meeting_process_running()
+        if name:
+            return True, f"会议软件运行中（{name}）"
+    return False, ""
