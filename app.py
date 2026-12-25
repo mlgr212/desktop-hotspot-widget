@@ -19,7 +19,13 @@ from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
 from PyQt5.QtMultimedia import QSoundEffect
 
 from autostart import is_autostart_enabled, set_autostart
-from hotspot import HotspotState, get_hotspot_status, is_internet_connected, set_hotspot
+from hotspot import (
+    HotspotState,
+    NetworkChangeListener,
+    get_hotspot_status,
+    is_internet_connected,
+    set_hotspot,
+)
 from shutdown_timer import (
     abort_system_shutdown,
     compute_target_datetime,
@@ -1012,9 +1018,11 @@ class DesktopWidgetApp:
         abort_system_shutdown()
 
         self._hotspot_busy = False
+        self._poll_busy = False
         self._manual_suppressed = False
         self._last_auto_attempt = 0.0
         self._last_hotspot_poll = 0.0
+        self._wake_event = threading.Event()
         self._tray_icon_key: tuple[bool, bool, HotspotState, bool] | None = None
         self._lock = threading.Lock()
 
@@ -1038,6 +1046,9 @@ class DesktopWidgetApp:
         self._sync_ui()
         if self.show_orb:
             self.orb.show()
+
+        self._net_listener = NetworkChangeListener(self._wake_event.set)
+        self._net_listener.start()
 
         self._monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self._monitor_thread.start()
@@ -1234,7 +1245,7 @@ class DesktopWidgetApp:
         self.panel.setFocus()
         if play_sound and not already_visible:
             self.sound.play("tap")
-        threading.Thread(target=self._poll_hotspot_once, daemon=True).start()
+        self._wake_event.set()  # 立即唤醒监测循环，让面板展开后尽快拿到最新状态
 
     def collapse_panel(self, play_sound: bool = True) -> None:
         was_visible = self.panel.isVisible()
@@ -1337,21 +1348,33 @@ class DesktopWidgetApp:
         self._set_message("已取消定时关机" if had_target else "当前没有待执行的定时关机")
         self._sync_ui()
 
+    def _hotspot_poll_interval(self) -> float:
+        """面板展开可见时高频刷新（8s），后台待命时低频兜底（45s）。"""
+        if self.is_expanded and self.panel.isVisible():
+            return 8.0
+        return 45.0
+
     def _poll_hotspot_once(self) -> None:
-        if self._hotspot_busy:
-            return
-        res = get_hotspot_status()
         with self._lock:
-            if res.state != "Unknown":
-                self.hotspot_state = res.state
-            self._last_hotspot_poll = time.monotonic()
+            if self._hotspot_busy or self._poll_busy:
+                return
+            self._poll_busy = True
+        try:
+            res = get_hotspot_status()
+            with self._lock:
+                if res.state != "Unknown":
+                    self.hotspot_state = res.state
+                self._last_hotspot_poll = time.monotonic()
+        finally:
+            with self._lock:
+                self._poll_busy = False
         self.bridge.stateChangedSignal.emit()
 
     def _monitor_loop(self) -> None:
         prev_online: bool | None = None
 
         while self.running:
-            online = is_internet_connected(timeout=1.5)
+            online = is_internet_connected(timeout=1.0)
             now_ts = time.monotonic()
 
             with self._lock:
@@ -1362,23 +1385,21 @@ class DesktopWidgetApp:
             if not online:
                 self._manual_suppressed = False
 
+            poll_interval = self._hotspot_poll_interval()
             need_poll = (
                 prev_online is None
                 or (online != prev_online)
-                or (now_ts - self._last_hotspot_poll >= 6.0)
+                or (now_ts - self._last_hotspot_poll >= poll_interval)
             )
             if need_poll and not busy:
-                st = get_hotspot_status()
-                with self._lock:
-                    if st.state != "Unknown":
-                        self.hotspot_state = st.state
-                    self._last_hotspot_poll = time.monotonic()
+                self._poll_hotspot_once()
+                now_ts = time.monotonic()
 
             if (
                 online
                 and auto_enabled
                 and not self._manual_suppressed
-                and not self._hotspot_busy
+                and not busy
                 and self.hotspot_state != "On"
                 and (now_ts - self._last_auto_attempt >= 30.0)
             ):
@@ -1394,14 +1415,20 @@ class DesktopWidgetApp:
                     elif res.ok:
                         self.hotspot_state = "On"
                 self.bridge.messageSignal.emit(res.message)
+                # 开关操作后状态刚变化，重置热点轮询计时，避免紧接着多查一次 PowerShell
+                self._last_hotspot_poll = time.monotonic()
 
             self.bridge.stateChangedSignal.emit()
             prev_online = online
 
-            for _ in range(10):
-                if not self.running:
-                    break
-                time.sleep(0.5)
+            # 计算下次唤醒时间：取热点轮询到期与（如需自动开启时的）重试到期之间的较小值
+            wait_s = max(0.5, poll_interval - (time.monotonic() - self._last_hotspot_poll))
+            if online and auto_enabled and not self._manual_suppressed and self.hotspot_state != "On":
+                retry_wait = max(0.5, 30.0 - (time.monotonic() - self._last_auto_attempt))
+                wait_s = min(wait_s, retry_wait)
+
+            self._wake_event.wait(timeout=wait_s)
+            self._wake_event.clear()
 
     def _set_message(self, msg: str) -> None:
         if msg:
@@ -1499,6 +1526,9 @@ class DesktopWidgetApp:
 
     def quit_app(self) -> None:
         self.running = False
+        self._wake_event.set()
+        if getattr(self, "_net_listener", None) is not None:
+            self._net_listener.stop()
         self._ui_timer.stop()
         self._save_config()
         if self._ipc_server is not None:

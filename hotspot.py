@@ -6,8 +6,10 @@ import base64
 import ctypes
 import socket
 import subprocess
+import threading
+from ctypes import wintypes
 from dataclasses import dataclass
-from typing import Literal
+from typing import Callable, Literal
 
 HotspotState = Literal["On", "Off", "InTransition", "Unknown"]
 
@@ -90,6 +92,102 @@ def _friendly_error(raw: str) -> str:
         return "未检测到可用网络配置文件，无法控制热点"
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     return lines[0] if lines else "操作移动热点失败"
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_ulonglong),
+        ("InternalHigh", ctypes.c_ulonglong),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
+class NetworkChangeListener:
+    """基于 IPHLPAPI NotifyAddrChange 的网卡地址变更通知：网络变化时触发回调，平时零 CPU 自旋。"""
+
+    _ERROR_IO_PENDING = 997
+    _INFINITE = 0xFFFFFFFF
+    _WAIT_OBJECT_0 = 0
+
+    def __init__(self, callback: Callable[[], None]) -> None:
+        self._callback = callback
+        self._stop_event = None
+        self._hev = None
+        self._thread: threading.Thread | None = None
+        self._ov: _OVERLAPPED | None = None
+        self._h_notify: wintypes.HANDLE | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            krnl = ctypes.windll.kernel32
+            self._stop_event = krnl.CreateEventW(None, True, False, None)
+            self._hev = krnl.CreateEventW(None, True, False, None)
+            if not self._stop_event or not self._hev:
+                self._close_handles()
+                return
+            self._thread = threading.Thread(target=self._run, name="NetAddrWatch", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stop_event:
+                ctypes.windll.kernel32.SetEvent(wintypes.HANDLE(self._stop_event))
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _close_handles(self) -> None:
+        krnl = ctypes.windll.kernel32
+        for h in (self._hev, self._stop_event):
+            if h:
+                krnl.CloseHandle(wintypes.HANDLE(h))
+        self._hev = None
+        self._stop_event = None
+
+    def _run(self) -> None:
+        krnl = ctypes.windll.kernel32
+        iphlpapi = ctypes.windll.iphlpapi
+        ov = _OVERLAPPED()
+        h_notify = wintypes.HANDLE()
+
+        def register() -> bool:
+            nonlocal ov, h_notify
+            krnl.ResetEvent(wintypes.HANDLE(self._hev))
+            ov = _OVERLAPPED()
+            ov.hEvent = wintypes.HANDLE(self._hev)
+            h_notify = wintypes.HANDLE()
+            ret = iphlpapi.NotifyAddrChange(ctypes.byref(h_notify), ctypes.byref(ov))
+            return ret in (0, self._ERROR_IO_PENDING)
+
+        active = register()
+        try:
+            while True:
+                handles = (wintypes.HANDLE * 2)(self._stop_event, self._hev)
+                wait_ret = krnl.WaitForMultipleObjects(2, handles, False, self._INFINITE)
+                if wait_ret == self._WAIT_OBJECT_0 or not self._stop_event:
+                    break  # stop_event signaled
+                if wait_ret == self._WAIT_OBJECT_0 + 1:
+                    # 网卡地址变化：先取消旧句柄再回调、重新注册
+                    if active:
+                        iphlpapi.CancelIPChangeNotify(ctypes.byref(ov))
+                        active = False
+                    try:
+                        self._callback()
+                    except Exception:
+                        pass
+                    active = register()
+        finally:
+            if active and ov.hEvent:
+                iphlpapi.CancelIPChangeNotify(ctypes.byref(ov))
+            if h_notify and h_notify.value:
+                krnl.CloseHandle(h_notify)
+            with self._lock:
+                self._close_handles()
 
 
 def is_internet_connected(timeout: float = 1.5) -> bool:
