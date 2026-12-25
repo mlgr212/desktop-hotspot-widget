@@ -407,8 +407,12 @@ def build_tray_icon(
 class ExpandedPanel(QtWidgets.QWidget):
     """极简白色圆角展开面板，随内容自动适应高度。"""
 
+    closed = QtCore.pyqtSignal()
+
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
+        self._was_active = False
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
         self.setWindowFlags(
             QtCore.Qt.FramelessWindowHint
             | QtCore.Qt.WindowStaysOnTopHint
@@ -450,13 +454,6 @@ class ExpandedPanel(QtWidgets.QWidget):
         self.lbl_status.setObjectName("TopStatus")
         top_row.addWidget(self.lbl_status)
         top_row.addStretch(1)
-
-        self.btn_collapse = QtWidgets.QPushButton("—")
-        self.btn_collapse.setObjectName("IconBtn")
-        self.btn_collapse.setFixedSize(24, 24)
-        self.btn_collapse.setToolTip("收起到后台")
-        self.btn_collapse.setCursor(QtCore.Qt.PointingHandCursor)
-        top_row.addWidget(self.btn_collapse)
 
         root_lay.addLayout(top_row)
 
@@ -534,6 +531,31 @@ class ExpandedPanel(QtWidgets.QWidget):
         self.lbl_msg.setWordWrap(True)
         self.lbl_msg.hide()
         root_lay.addWidget(self.lbl_msg)
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        self._was_active = False
+        super().showEvent(event)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        self._was_active = False
+        self.closed.emit()
+        super().hideEvent(event)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        if event.type() == QtCore.QEvent.ActivationChange:
+            if self.isActiveWindow():
+                self._was_active = True
+            elif self._was_active:
+                self._was_active = False
+                self.hide()
+        super().changeEvent(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == QtCore.Qt.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _make_time_spin(self, maximum: int, default: int) -> QtWidgets.QSpinBox:
         spin = QtWidgets.QSpinBox()
@@ -988,7 +1010,7 @@ class DesktopWidgetApp:
         self.orb.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.orb.customContextMenuRequested.connect(self._show_context_menu)
 
-        self.panel.btn_collapse.clicked.connect(self.collapse_panel)
+        self.panel.closed.connect(self.collapse_panel)
         self.panel.btn_open_hs.clicked.connect(lambda: self._trigger_hotspot(True))
         self.panel.btn_close_hs.clicked.connect(lambda: self._trigger_hotspot(False))
         self.panel.btn_set_sd.clicked.connect(self._on_schedule_shutdown)
@@ -1126,6 +1148,7 @@ class DesktopWidgetApp:
         self.panel.show()
         self.panel.raise_()
         _force_foreground(self.panel)
+        self.panel.setFocus()
         threading.Thread(target=self._poll_hotspot_once, daemon=True).start()
 
     def collapse_panel(self) -> None:
