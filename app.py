@@ -31,6 +31,7 @@ from hotspot import (
     set_hotspot,
     should_defer_shutdown,
 )
+from pomodoro import PomodoroConfig, PomodoroPhase, PomodoroTimer
 from shutdown_timer import (
     abort_system_shutdown,
     compute_target_datetime,
@@ -48,8 +49,11 @@ _ERROR_ALREADY_EXISTS = 183
 
 FONT_FAMILY = "Microsoft YaHei UI"
 ORB_DIAMETER = 54
-ORB_MARGIN = 12
-ORB_WIDGET_SIZE = ORB_DIAMETER + ORB_MARGIN * 2
+ORB_MARGIN = 20
+ORB_EXTRA_BOTTOM = 10
+ORB_WIDGET_W = ORB_DIAMETER + ORB_MARGIN * 2
+ORB_WIDGET_H = ORB_DIAMETER + ORB_MARGIN * 2 + ORB_EXTRA_BOTTOM
+ORB_WIDGET_SIZE = ORB_WIDGET_W
 
 _BRAND_PIXMAP_LOADED = False
 _BRAND_PIXMAP: QtGui.QPixmap | None = None
@@ -145,6 +149,9 @@ class SoundPlayer:
             "tap": [(1046, 48, 0.85)],
             "confirm": [(784, 55, 0.8), (1175, 85, 0.8)],
             "cancel": [(740, 55, 0.8), (523, 85, 0.75)],
+            "startup": [(523, 60, 0.72), (659, 65, 0.76), (784, 110, 0.8)],
+            "focus_done": [(659, 65, 0.8), (880, 65, 0.8), (1175, 110, 0.82)],
+            "break_done": [(880, 65, 0.8), (1046, 95, 0.8)],
         }.items():
             try:
                 wav_path = sound_dir / f"{name}.wav"
@@ -254,13 +261,18 @@ class FloatingOrb(QtWidgets.QWidget):
             | QtCore.Qt.Tool
         )
         self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-        self.setFixedSize(ORB_WIDGET_SIZE, ORB_WIDGET_SIZE)
+        self.setFixedSize(ORB_WIDGET_W, ORB_WIDGET_H)
         self.setCursor(QtCore.Qt.PointingHandCursor)
 
         self._online = False
         self._auto_enabled = True
         self._hotspot_state: HotspotState = "Unknown"
         self._has_shutdown = False
+        self._pomo_phase: PomodoroPhase = "idle"
+        self._pomo_running = False
+        self._pomo_progress = 0.0
+        self._pomo_label = ""
+        self._pulse_phase = 0.0
         self._hovered = False
 
         self._press_global: QtCore.QPoint | None = None
@@ -273,11 +285,21 @@ class FloatingOrb(QtWidgets.QWidget):
         auto_enabled: bool,
         hotspot_state: HotspotState,
         has_shutdown: bool,
+        pomo_phase: PomodoroPhase = "idle",
+        pomo_running: bool = False,
+        pomo_progress: float = 0.0,
+        pomo_label: str = "",
+        pulse_phase: float = 0.0,
     ) -> None:
         self._online = online
         self._auto_enabled = auto_enabled
         self._hotspot_state = hotspot_state
         self._has_shutdown = has_shutdown
+        self._pomo_phase = pomo_phase
+        self._pomo_running = pomo_running
+        self._pomo_progress = max(0.0, min(1.0, pomo_progress))
+        self._pomo_label = pomo_label
+        self._pulse_phase = pulse_phase
         self.update()
 
     def enterEvent(self, _event: QtCore.QEvent) -> None:
@@ -320,9 +342,9 @@ class FloatingOrb(QtWidgets.QWidget):
     def _clamp_pos(self, pos: QtCore.QPoint) -> QtCore.QPoint:
         screen = QtWidgets.QApplication.desktop().availableGeometry(self)
         min_x = screen.left() - ORB_MARGIN + 4
-        max_x = screen.right() - ORB_WIDGET_SIZE + ORB_MARGIN - 4
+        max_x = screen.right() - ORB_WIDGET_W + ORB_MARGIN - 4
         min_y = screen.top() - ORB_MARGIN + 4
-        max_y = screen.bottom() - ORB_WIDGET_SIZE + ORB_MARGIN - 4
+        max_y = screen.bottom() - ORB_WIDGET_H + ORB_MARGIN + ORB_EXTRA_BOTTOM - 4
         return QtCore.QPoint(
             max(min_x, min(pos.x(), max_x)),
             max(min_y, min(pos.y(), max_y)),
@@ -365,39 +387,112 @@ class FloatingOrb(QtWidgets.QWidget):
         p.setBrush(bg)
         p.drawEllipse(rect)
 
+        pomo_active = self._pomo_phase != "idle"
+        cx = rect.center().x()
+        cy = rect.center().y()
+
         brand_pm = get_brand_pixmap()
         if brand_pm is not None:
-            icon_size = 38.0
-            cx = rect.center().x()
-            cy = rect.center().y()
+            icon_size = 34.0 if pomo_active else 38.0
             target = QtCore.QRectF(cx - icon_size / 2, cy - icon_size / 2, icon_size, icon_size)
             p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
             p.drawPixmap(target, brand_pm, QtCore.QRectF(brand_pm.rect()))
         else:
-            # 居中的 3 层雷达波矢量图标（图标文件缺失时回退）
-            cx = rect.center().x()
-            base_y = rect.center().y() + 8.5
-
+            base_y = cy + 8.5
             p.setPen(QtCore.Qt.NoPen)
             p.setBrush(dot_color)
             p.drawEllipse(QtCore.QPointF(cx, base_y), 2.8, 2.8)
-
             wave_pen = QtGui.QPen(wave_color, wave_w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap)
             p.setPen(wave_pen)
             p.setBrush(QtCore.Qt.NoBrush)
-
             for r in (7.5, 12.5, 17.5):
                 arc_rect = QtCore.QRectF(cx - r, base_y - r, r * 2, r * 2)
-                # 向上 90° 扇形雷达波（Qt 1/16 度单位：45° 到 135°）
                 p.drawArc(arc_rect, 45 * 16, 90 * 16)
 
-        # 定时关机激活时，在圆圈右上角显示琥珀色提醒小圆点
+        # 方案 A：外圈番茄时钟时间流动环 + 呼吸光点 + 环外底部小胶囊
+        flow_r = ORB_DIAMETER / 2 + 6.0
+        if pomo_active:
+            flow_rect = QtCore.QRectF(cx - flow_r, cy - flow_r, flow_r * 2, flow_r * 2)
+            if not self._pomo_running:
+                track_pen = QtGui.QPen(QtGui.QColor("#CBD5E1"), 3.2, QtCore.Qt.DashLine, QtCore.Qt.RoundCap)
+                c_main = QtGui.QColor("#64748B")
+            elif self._pomo_phase == "focus":
+                track_pen = QtGui.QPen(QtGui.QColor("#E2E8F0"), 3.2)
+                c_main = QtGui.QColor("#F97316")
+            else:
+                track_pen = QtGui.QPen(QtGui.QColor("#E2E8F0"), 3.2)
+                c_main = QtGui.QColor("#14B8A6")
+
+            p.setPen(track_pen)
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawEllipse(flow_rect)
+
+            span_deg = -360.0 * self._pomo_progress
+            if abs(span_deg) > 0.5:
+                p.setPen(QtGui.QPen(c_main, 3.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                p.drawArc(flow_rect, int(90 * 16), int(span_deg * 16))
+
+            end_deg = 90.0 - 360.0 * self._pomo_progress
+            end_rad = math.radians(end_deg)
+            bx = cx + flow_r * math.cos(end_rad)
+            by = cy - flow_r * math.sin(end_rad)
+
+            if self._pomo_running:
+                tail_pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 130), 1.9, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap)
+                p.setPen(tail_pen)
+                p.drawArc(flow_rect, int((end_deg + 4) * 16), int(18 * 16))
+
+                pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
+                halo = QtGui.QColor(c_main)
+                halo.setAlpha(int(40 + 48 * pulse))
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(halo)
+                halo_r = 5.4 + 2.2 * pulse
+                p.drawEllipse(QtCore.QPointF(bx, by), halo_r, halo_r)
+
+            p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.2))
+            p.setBrush(c_main)
+            p.drawEllipse(QtCore.QPointF(bx, by), 3.2, 3.2)
+
+            if not self._pomo_running:
+                pill = QtCore.QRectF(cx + 15, cy + 15, 16, 16)
+                p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.4))
+                p.setBrush(QtGui.QColor("#64748B"))
+                p.drawEllipse(pill)
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(QtGui.QColor("#FFFFFF"))
+                p.drawRect(QtCore.QRectF(pill.center().x() - 3, pill.center().y() - 3.5, 2, 7))
+                p.drawRect(QtCore.QRectF(pill.center().x() + 1, pill.center().y() - 3.5, 2, 7))
+            elif self._pomo_label:
+                pw, ph = 38.0, 15.0
+                pr = QtCore.QRectF(cx - pw / 2, cy + flow_r + 4.0, pw, ph)
+                p.setPen(QtGui.QPen(QtGui.QColor("#E2E8F0"), 1.0))
+                p.setBrush(QtGui.QColor("#FFFFFF"))
+                p.drawRoundedRect(pr, 7.5, 7.5)
+                font = QtGui.QFont(FONT_FAMILY)
+                font.setPixelSize(9)
+                font.setBold(True)
+                p.setFont(font)
+                p.setPen(QtGui.QColor("#EA580C" if self._pomo_phase == "focus" else "#0F766E"))
+                p.drawText(pr, QtCore.Qt.AlignCenter, self._pomo_label)
+
         if self._has_shutdown:
-            badge_x = rect.right() - 7
-            badge_y = rect.top() + 7
-            p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.6))
-            p.setBrush(QtGui.QColor("#F59E0B"))
-            p.drawEllipse(QtCore.QPointF(badge_x, badge_y), 4.8, 4.8)
+            if pomo_active:
+                ang = math.radians(42.0)
+                sx = cx + (flow_r + 6.5) * math.cos(ang)
+                sy = cy - (flow_r + 6.5) * math.sin(ang)
+                p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.8))
+                p.setBrush(QtGui.QColor("#FACC15"))
+                p.drawEllipse(QtCore.QPointF(sx, sy), 4.8, 4.8)
+                p.setPen(QtGui.QPen(QtGui.QColor("#B45309"), 1.1))
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.drawEllipse(QtCore.QPointF(sx, sy), 4.8, 4.8)
+            else:
+                badge_x = rect.right() - 7
+                badge_y = rect.top() + 7
+                p.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.6))
+                p.setBrush(QtGui.QColor("#F59E0B"))
+                p.drawEllipse(QtCore.QPointF(badge_x, badge_y), 4.8, 4.8)
 
 
 def build_tray_icon(
@@ -529,7 +624,14 @@ class _ChevronComboBox(QtWidgets.QComboBox):
 
 
 class UnifiedPanel(QtWidgets.QWidget):
-    """统一固定尺寸（卡片 296×318）三页控制中心：快捷 | 通用 | 策略（含 Wi-Fi 子页）。"""
+    """统一固定尺寸（卡片 296×296）三页控制中心：快捷（滚轮） | 通用 | 策略。"""
+
+    PAGE_QUICK = 0
+    PAGE_GENERAL = 1
+    PAGE_POLICY = 2
+    PAGE_WIFI = 3
+    PAGE_DEVICES = 4
+    PAGE_POMO_CFG = 5
 
     closed = QtCore.pyqtSignal()
     wifiRuleSaved = QtCore.pyqtSignal()
@@ -604,22 +706,25 @@ class UnifiedPanel(QtWidgets.QWidget):
             tab_lay.addWidget(btn, 1)
         root.addWidget(tab_bar)
 
-        # === 固定内容槽（5 页：快捷 / 通用 / 策略 / Wi-Fi 子页 / 设备详情子页） ===
+        # === 固定内容槽（6 页：快捷 / 通用 / 策略 / Wi-Fi 子页 / 设备详情子页 / 番茄设置子页） ===
         self.stack = QtWidgets.QStackedWidget()
         self.stack.addWidget(self._build_quick_page())
         self.stack.addWidget(self._build_general_page(show_orb_row))
         self.stack.addWidget(self._build_policy_page())
         self.stack.addWidget(self._build_wifi_subpage())
         self.stack.addWidget(self._build_devices_subpage())
+        self.stack.addWidget(self._build_pomo_cfg_page())
         root.addWidget(self.stack, 1)
 
         self._tab_group.buttonClicked[int].connect(self.set_tab)
         self.lbl_badge.clicked.connect(self._open_devices_subpage)
-        self.btn_cfg_wifi.clicked.connect(lambda: self.set_tab(3))
-        self.btn_wifi_back.clicked.connect(lambda: self.set_tab(2))
+        self.btn_cfg_wifi.clicked.connect(lambda: self.set_tab(self.PAGE_WIFI))
+        self.btn_wifi_back.clicked.connect(lambda: self.set_tab(self.PAGE_POLICY))
         self.btn_wifi_save.clicked.connect(self._on_wifi_save_clicked)
         self.btn_devices_back.clicked.connect(lambda: self.set_tab(self._devices_return_tab))
         self.btn_devices_refresh.clicked.connect(self.refreshDevicesRequested.emit)
+        self.btn_cfg_pomo.clicked.connect(lambda: self.set_tab(self.PAGE_POMO_CFG))
+        self.btn_pomo_back.clicked.connect(lambda: self.set_tab(self.PAGE_QUICK))
 
         self._apply_styles()
         self.setFixedSize(
@@ -683,16 +788,28 @@ class UnifiedPanel(QtWidgets.QWidget):
 
     def _build_quick_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
+        outer_lay = QtWidgets.QVBoxLayout(page)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(0)
+
+        self.quick_scroll = QtWidgets.QScrollArea()
+        self.quick_scroll.setObjectName("QuickScroll")
+        self.quick_scroll.setWidgetResizable(True)
+        self.quick_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.quick_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+
+        host = QtWidgets.QWidget()
+        host.setObjectName("QuickScrollHost")
+        lay = QtWidgets.QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 6, 2)
+        lay.setSpacing(9)
 
         # 热点卡片（极简：标题 + 可选策略说明 + 开启/关闭按钮）
         sec_hs = QtWidgets.QFrame()
         sec_hs.setObjectName("Section")
         hs_lay = QtWidgets.QVBoxLayout(sec_hs)
-        hs_lay.setContentsMargins(12, 13, 12, 13)
-        hs_lay.setSpacing(10)
+        hs_lay.setContentsMargins(12, 12, 12, 12)
+        hs_lay.setSpacing(9)
 
         hs_top = QtWidgets.QHBoxLayout()
         hs_top.setSpacing(6)
@@ -710,23 +827,23 @@ class UnifiedPanel(QtWidgets.QWidget):
         btn_row.setSpacing(8)
         self.btn_open_hs = QtWidgets.QPushButton("开启")
         self.btn_open_hs.setObjectName("SoftBlueBtn")
-        self.btn_open_hs.setFixedHeight(38)
+        self.btn_open_hs.setFixedHeight(36)
         self.btn_open_hs.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_close_hs = QtWidgets.QPushButton("关闭")
         self.btn_close_hs.setObjectName("SoftRedBtn")
-        self.btn_close_hs.setFixedHeight(38)
+        self.btn_close_hs.setFixedHeight(36)
         self.btn_close_hs.setCursor(QtCore.Qt.PointingHandCursor)
         btn_row.addWidget(self.btn_open_hs, 1)
         btn_row.addWidget(self.btn_close_hs, 1)
         hs_lay.addLayout(btn_row)
-        lay.addWidget(sec_hs, 1)
+        lay.addWidget(sec_hs)
 
         # 定时关机卡片（极简：标题 + 状态 + 时间输入与操作按钮）
         sec_sd = QtWidgets.QFrame()
         sec_sd.setObjectName("Section")
         sd_lay = QtWidgets.QVBoxLayout(sec_sd)
-        sd_lay.setContentsMargins(12, 13, 12, 13)
-        sd_lay.setSpacing(10)
+        sd_lay.setContentsMargins(12, 12, 12, 12)
+        sd_lay.setSpacing(9)
 
         sd_top = QtWidgets.QHBoxLayout()
         lbl_sd = QtWidgets.QLabel("定时关机")
@@ -762,8 +879,68 @@ class UnifiedPanel(QtWidgets.QWidget):
         sd_row.addWidget(self.btn_set_sd)
         sd_row.addWidget(self.btn_cancel_sd)
         sd_lay.addLayout(sd_row)
+        lay.addWidget(sec_sd)
 
-        lay.addWidget(sec_sd, 1)
+        # 番茄时钟小卡片（滚轮下拉可见，与热点 / 关机样式统一）
+        sec_pomo = QtWidgets.QFrame()
+        sec_pomo.setObjectName("Section")
+        pomo_lay = QtWidgets.QVBoxLayout(sec_pomo)
+        pomo_lay.setContentsMargins(12, 12, 12, 15)
+        pomo_lay.setSpacing(8)
+
+        pomo_top = QtWidgets.QHBoxLayout()
+        pomo_top.setSpacing(6)
+        lbl_pomo = QtWidgets.QLabel("番茄时钟")
+        lbl_pomo.setObjectName("SectionTitle")
+        pomo_top.addWidget(lbl_pomo)
+        self.btn_cfg_pomo = QtWidgets.QPushButton("设置 ›")
+        self.btn_cfg_pomo.setObjectName("MiniLinkBtn")
+        self.btn_cfg_pomo.setFixedHeight(18)
+        self.btn_cfg_pomo.setCursor(QtCore.Qt.PointingHandCursor)
+        pomo_top.addWidget(self.btn_cfg_pomo)
+        pomo_top.addStretch(1)
+        self.lbl_pomo_state = QtWidgets.QLabel("未开始")
+        self.lbl_pomo_state.setObjectName("SubHint")
+        pomo_top.addWidget(self.lbl_pomo_state)
+        pomo_lay.addLayout(pomo_top)
+
+        pomo_row = QtWidgets.QHBoxLayout()
+        pomo_row.setSpacing(5)
+        self.lbl_pomo_time = QtWidgets.QLabel("25:00")
+        self.lbl_pomo_time.setObjectName("PomoTime")
+        pomo_row.addWidget(self.lbl_pomo_time)
+        pomo_row.addStretch(1)
+
+        self.btn_pomo_toggle = QtWidgets.QPushButton("开始")
+        self.btn_pomo_toggle.setObjectName("SoftOrangeBtn")
+        self.btn_pomo_toggle.setFixedSize(54, 32)
+        self.btn_pomo_toggle.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_pomo_skip = QtWidgets.QPushButton("跳过")
+        self.btn_pomo_skip.setObjectName("MutedBtn")
+        self.btn_pomo_skip.setFixedSize(46, 32)
+        self.btn_pomo_skip.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_pomo_reset = QtWidgets.QPushButton("重置")
+        self.btn_pomo_reset.setObjectName("MutedBtn")
+        self.btn_pomo_reset.setFixedSize(46, 32)
+        self.btn_pomo_reset.setCursor(QtCore.Qt.PointingHandCursor)
+        pomo_row.addWidget(self.btn_pomo_toggle)
+        pomo_row.addWidget(self.btn_pomo_skip)
+        pomo_row.addWidget(self.btn_pomo_reset)
+        pomo_lay.addLayout(pomo_row)
+
+        self.pomo_bar = QtWidgets.QProgressBar()
+        self.pomo_bar.setObjectName("PomoBar")
+        self.pomo_bar.setRange(0, 1000)
+        self.pomo_bar.setValue(0)
+        self.pomo_bar.setTextVisible(False)
+        self.pomo_bar.setFixedHeight(4)
+        pomo_lay.addWidget(self.pomo_bar)
+
+        lay.addWidget(sec_pomo)
+        lay.addStretch(1)
+
+        self.quick_scroll.setWidget(host)
+        outer_lay.addWidget(self.quick_scroll, 1)
         return page
 
     def _build_general_page(self, show_orb_row: bool) -> QtWidgets.QWidget:
@@ -1022,7 +1199,86 @@ class UnifiedPanel(QtWidgets.QWidget):
         cur = self.stack.currentIndex()
         if cur in (0, 1, 2):
             self._devices_return_tab = cur
-        self.set_tab(4)
+        self.set_tab(self.PAGE_DEVICES)
+
+    def _make_pomo_spin(self, min_val: int, max_val: int, val: int) -> QtWidgets.QSpinBox:
+        spin = QtWidgets.QSpinBox()
+        spin.setObjectName("PomoSpin")
+        spin.setRange(min_val, max_val)
+        spin.setValue(val)
+        spin.setAlignment(QtCore.Qt.AlignCenter)
+        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        spin.setFixedSize(44, 24)
+        return spin
+
+    def _build_pomo_cfg_page(self) -> QtWidgets.QWidget:
+        """番茄时钟参数设置子页（同尺寸卡片内切换）。"""
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        sec = QtWidgets.QFrame()
+        sec.setObjectName("Section")
+        sec_lay = QtWidgets.QVBoxLayout(sec)
+        sec_lay.setContentsMargins(14, 10, 14, 10)
+        sec_lay.setSpacing(6)
+
+        sub_hdr = QtWidgets.QHBoxLayout()
+        self.btn_pomo_back = QtWidgets.QPushButton("‹ 返回")
+        self.btn_pomo_back.setObjectName("BackBtn")
+        self.btn_pomo_back.setFixedHeight(20)
+        self.btn_pomo_back.setCursor(QtCore.Qt.PointingHandCursor)
+        sub_hdr.addWidget(self.btn_pomo_back)
+        sub_hdr.addStretch(1)
+        lbl_title = QtWidgets.QLabel("番茄设置")
+        lbl_title.setObjectName("SectionTitle")
+        sub_hdr.addWidget(lbl_title)
+        sub_hdr.addStretch(1)
+        self.lbl_pomo_today = QtWidgets.QLabel("今日 0")
+        self.lbl_pomo_today.setObjectName("SubHint")
+        sub_hdr.addWidget(self.lbl_pomo_today)
+        sec_lay.addLayout(sub_hdr)
+
+        sec_lay.addWidget(self._make_divider())
+
+        def add_spin_row(label: str, spin: QtWidgets.QSpinBox, unit: str) -> None:
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(6)
+            lbl = QtWidgets.QLabel(label)
+            lbl.setObjectName("ItemCompact")
+            row.addWidget(lbl)
+            row.addStretch(1)
+            row.addWidget(spin)
+            u = QtWidgets.QLabel(unit)
+            u.setObjectName("SettingsTag")
+            u.setFixedWidth(26)
+            row.addWidget(u)
+            sec_lay.addLayout(row)
+
+        self.spin_pomo_focus = self._make_pomo_spin(1, 180, 25)
+        add_spin_row("专注时长", self.spin_pomo_focus, "分钟")
+        sec_lay.addWidget(self._make_divider())
+        self.spin_pomo_short = self._make_pomo_spin(1, 60, 5)
+        add_spin_row("短休时长", self.spin_pomo_short, "分钟")
+        sec_lay.addWidget(self._make_divider())
+        self.spin_pomo_long = self._make_pomo_spin(1, 90, 15)
+        add_spin_row("长休时长", self.spin_pomo_long, "分钟")
+        sec_lay.addWidget(self._make_divider())
+        self.spin_pomo_rounds = self._make_pomo_spin(1, 12, 4)
+        add_spin_row("长休周期", self.spin_pomo_rounds, "轮")
+        sec_lay.addWidget(self._make_divider())
+        auto_row = QtWidgets.QHBoxLayout()
+        auto_lbl = QtWidgets.QLabel("自动进入下一段")
+        auto_lbl.setObjectName("ItemCompact")
+        auto_row.addWidget(auto_lbl)
+        auto_row.addStretch(1)
+        self.switch_pomo_auto = ToggleSwitch(False)
+        auto_row.addWidget(self.switch_pomo_auto)
+        sec_lay.addLayout(auto_row)
+
+        lay.addWidget(sec, 1)
+        return page
         self.refreshDevicesRequested.emit()
 
     def set_devices(self, devices: list[HotspotClient], hotspot_on: bool) -> None:
@@ -1114,21 +1370,23 @@ class UnifiedPanel(QtWidgets.QWidget):
         return self.stack.currentIndex()
 
     def set_tab(self, index: int) -> None:
-        idx = max(0, min(4, index))
+        idx = max(0, min(self.PAGE_POMO_CFG, index))
         self.stack.setCurrentIndex(idx)
-        if idx == 3:
-            tab_active = 2
-        elif idx == 4:
+        if idx == self.PAGE_WIFI:
+            tab_active = self.PAGE_POLICY
+        elif idx == self.PAGE_DEVICES:
             tab_active = self._devices_return_tab
+        elif idx == self.PAGE_POMO_CFG:
+            tab_active = self.PAGE_QUICK
         else:
             tab_active = idx
-        self.btn_tab_quick.setChecked(tab_active == 0)
-        self.btn_tab_general.setChecked(tab_active == 1)
-        self.btn_tab_policy.setChecked(tab_active == 2)
-        if idx == 1:
+        self.btn_tab_quick.setChecked(tab_active == self.PAGE_QUICK)
+        self.btn_tab_general.setChecked(tab_active == self.PAGE_GENERAL)
+        self.btn_tab_policy.setChecked(tab_active == self.PAGE_POLICY)
+        if idx == self.PAGE_GENERAL:
             self.lbl_general_note.setText("")
             self.lbl_general_note.hide()
-        elif idx == 3:
+        elif idx == self.PAGE_WIFI:
             self.lbl_wifi_note.setText("保存后立即按新规则重新判断")
 
     def set_rule_enabled(self, enabled: bool) -> None:
@@ -1189,10 +1447,12 @@ class UnifiedPanel(QtWidgets.QWidget):
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         if event.key() == QtCore.Qt.Key_Escape:
             cur = self.stack.currentIndex()
-            if cur == 3:
-                self.set_tab(2)
-            elif cur == 4:
+            if cur == self.PAGE_WIFI:
+                self.set_tab(self.PAGE_POLICY)
+            elif cur == self.PAGE_DEVICES:
                 self.set_tab(self._devices_return_tab)
+            elif cur == self.PAGE_POMO_CFG:
+                self.set_tab(self.PAGE_QUICK)
             else:
                 self.closed.emit()
             event.accept()
@@ -1240,22 +1500,27 @@ class UnifiedPanel(QtWidgets.QWidget):
             QPushButton#HeaderBadge:hover {{
                 background-color: #DBEAFE;
             }}
-            QScrollArea#DeviceScroll, QWidget#DeviceListHost {{
+            QScrollArea#DeviceScroll, QWidget#DeviceListHost,
+            QScrollArea#QuickScroll, QWidget#QuickScrollHost {{
                 background-color: transparent;
                 border: none;
             }}
-            QScrollArea#DeviceScroll QScrollBar:vertical {{
+            QScrollArea#DeviceScroll QScrollBar:vertical,
+            QScrollArea#QuickScroll QScrollBar:vertical {{
                 background: transparent;
                 width: 4px;
                 margin: 2px 0;
             }}
-            QScrollArea#DeviceScroll QScrollBar::handle:vertical {{
+            QScrollArea#DeviceScroll QScrollBar::handle:vertical,
+            QScrollArea#QuickScroll QScrollBar::handle:vertical {{
                 background: #CBD5E1;
                 border-radius: 2px;
                 min-height: 20px;
             }}
             QScrollArea#DeviceScroll QScrollBar::add-line:vertical,
-            QScrollArea#DeviceScroll QScrollBar::sub-line:vertical {{
+            QScrollArea#DeviceScroll QScrollBar::sub-line:vertical,
+            QScrollArea#QuickScroll QScrollBar::add-line:vertical,
+            QScrollArea#QuickScroll QScrollBar::sub-line:vertical {{
                 height: 0px;
             }}
             QPushButton#DeviceRow {{
@@ -1354,6 +1619,58 @@ class UnifiedPanel(QtWidgets.QWidget):
             }}
             QPushButton#SoftBlueBtn:hover {{
                 background-color: #DBEAFE;
+            }}
+            QLabel#PomoTime {{
+                font-size: 16px;
+                font-weight: 700;
+                color: #0F172A;
+            }}
+            QProgressBar#PomoBar {{
+                background-color: #E2E8F0;
+                border: none;
+                border-radius: 2px;
+            }}
+            QProgressBar#PomoBar::chunk {{
+                background-color: #F97316;
+                border-radius: 2px;
+            }}
+            QPushButton#SoftOrangeBtn {{
+                background-color: #FFF7ED;
+                color: #EA580C;
+                border: none;
+                border-radius: 9px;
+                font-size: 12px;
+                font-weight: 600;
+                outline: none;
+            }}
+            QPushButton#SoftOrangeBtn:hover {{
+                background-color: #FFEDD5;
+            }}
+            QPushButton#SoftTealBtn {{
+                background-color: #F0FDFA;
+                color: #0F766E;
+                border: none;
+                border-radius: 9px;
+                font-size: 12px;
+                font-weight: 600;
+                outline: none;
+            }}
+            QPushButton#SoftTealBtn:hover {{
+                background-color: #CCFBF1;
+            }}
+            QSpinBox#PomoSpin {{
+                background-color: #FFFFFF;
+                color: #0F172A;
+                border: 1px solid #CBD5E1;
+                border-radius: 7px;
+                font-size: 12px;
+                padding: 0px;
+            }}
+            QSpinBox#PomoSpin:hover {{
+                border: 1px solid #94A3B8;
+            }}
+            QSpinBox#PomoSpin:focus {{
+                border: 1px solid #2563EB;
             }}
             QPushButton#SoftRedBtn {{
                 background-color: #FEF2F2;
@@ -1580,6 +1897,19 @@ class DesktopWidgetApp:
         self._shutdown_defer_reason = ""
 
         self.sound = SoundPlayer(enabled=bool(self.config.get("sound_enabled", True)))
+        self.pomodoro = PomodoroTimer(
+            config=PomodoroConfig(
+                focus_min=int(self.config.get("pomodoro_focus_min", 25)),
+                short_break_min=int(self.config.get("pomodoro_short_break_min", 5)),
+                long_break_min=int(self.config.get("pomodoro_long_break_min", 15)),
+                rounds_before_long=int(self.config.get("pomodoro_rounds_before_long", 4)),
+                auto_next=bool(self.config.get("pomodoro_auto_next", False)),
+            ),
+            completed_today=int(self.config.get("pomodoro_completed_today", 0)),
+            completed_date=str(self.config.get("pomodoro_completed_date", "")),
+        )
+        self._pomo_style_key: tuple[PomodoroPhase, bool] | None = None
+        self._pulse_phase = 0.0
 
         self.bridge = SignalBridge()
         self.bridge.messageSignal.connect(self._set_message)
@@ -1589,6 +1919,11 @@ class DesktopWidgetApp:
         self.orb = FloatingOrb()
         self.panel = UnifiedPanel(show_orb_row=self.tray_available)
         self.tray: QtWidgets.QSystemTrayIcon | None = None
+
+        # 仅在番茄运行且悬浮球可见时启用轻量光点呼吸动画（空闲零开销）
+        self._orb_anim_timer = QtCore.QTimer()
+        self._orb_anim_timer.setInterval(90)
+        self._orb_anim_timer.timeout.connect(self._on_orb_anim_tick)
 
         self._init_ui_state()
         self._bind_events()
@@ -1608,6 +1943,21 @@ class DesktopWidgetApp:
         self._ui_timer = QtCore.QTimer()
         self._ui_timer.timeout.connect(self._sync_ui)
         self._ui_timer.start(1000)
+
+        self._startup_sound_retries = 0
+        QtCore.QTimer.singleShot(250, self._play_startup_sound)
+
+    def _play_startup_sound(self) -> None:
+        if not self.running or not self.sound.enabled:
+            return
+        effect = self.sound._effects.get("startup")
+        if effect is None:
+            return
+        if effect.status() == QSoundEffect.Loading and self._startup_sound_retries < 5:
+            self._startup_sound_retries += 1
+            QtCore.QTimer.singleShot(200, self._play_startup_sound)
+            return
+        self.sound.play("startup")
 
     def _load_config(self) -> dict:
         if CONFIG_PATH.exists():
@@ -1635,6 +1985,14 @@ class DesktopWidgetApp:
         self.config["idle_off_enabled"] = self.panel.switch_idle.isChecked()
         self.config["defer_fullscreen_enabled"] = self.panel.switch_fullscreen.isChecked()
         self.config["defer_meeting_enabled"] = self.panel.switch_meeting.isChecked()
+        pc = self.pomodoro.config
+        self.config["pomodoro_focus_min"] = pc.focus_min
+        self.config["pomodoro_short_break_min"] = pc.short_break_min
+        self.config["pomodoro_long_break_min"] = pc.long_break_min
+        self.config["pomodoro_rounds_before_long"] = pc.rounds_before_long
+        self.config["pomodoro_auto_next"] = pc.auto_next
+        self.config["pomodoro_completed_today"] = self.pomodoro.completed_today
+        self.config["pomodoro_completed_date"] = self.pomodoro.completed_date
         try:
             CONFIG_PATH.write_text(
                 json.dumps(self.config, ensure_ascii=False, indent=2),
@@ -1655,6 +2013,17 @@ class DesktopWidgetApp:
             h, m = 23, 30
         self.panel.spin_hour.setValue(max(0, min(23, h)))
         self.panel.spin_min.setValue(max(0, min(59, m)))
+        pc = self.pomodoro.config
+        for spin, val in (
+            (self.panel.spin_pomo_focus, pc.focus_min),
+            (self.panel.spin_pomo_short, pc.short_break_min),
+            (self.panel.spin_pomo_long, pc.long_break_min),
+            (self.panel.spin_pomo_rounds, pc.rounds_before_long),
+        ):
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+        self.panel.switch_pomo_auto.setCheckedSilent(pc.auto_next)
         self._load_smart_controls()
 
     def _load_smart_controls(self) -> None:
@@ -1716,6 +2085,12 @@ class DesktopWidgetApp:
         p.btn_close_hs.clicked.connect(lambda: self._trigger_hotspot(False))
         p.btn_set_sd.clicked.connect(self._on_schedule_shutdown)
         p.btn_cancel_sd.clicked.connect(self._on_cancel_shutdown)
+        p.btn_pomo_toggle.clicked.connect(self._on_pomo_toggle)
+        p.btn_pomo_skip.clicked.connect(self._on_pomo_skip)
+        p.btn_pomo_reset.clicked.connect(self._on_pomo_reset)
+        for spin in (p.spin_pomo_focus, p.spin_pomo_short, p.spin_pomo_long, p.spin_pomo_rounds):
+            spin.valueChanged.connect(self._on_pomo_cfg_changed)
+        p.switch_pomo_auto.toggled.connect(self._on_pomo_cfg_changed)
 
         p.switch_auto.toggled.connect(self._on_auto_toggle)
         p.switch_autostart.toggled.connect(self._on_autostart_toggle)
@@ -1797,8 +2172,8 @@ class DesktopWidgetApp:
         x = self.config.get("circle_x")
         y = self.config.get("circle_y")
         if not isinstance(x, int) or not isinstance(y, int):
-            x = screen.right() - ORB_WIDGET_SIZE - 16
-            y = screen.bottom() - ORB_WIDGET_SIZE - 36
+            x = screen.right() - ORB_WIDGET_W - 16
+            y = screen.bottom() - ORB_WIDGET_H - 36
         clamped = self.orb._clamp_pos(QtCore.QPoint(x, y))
         self.orb.move(clamped)
 
@@ -2256,15 +2631,109 @@ class DesktopWidgetApp:
             return "已手动关闭，本次不自动开"
         return ""
 
+    def _on_orb_anim_tick(self) -> None:
+        if not (self.pomodoro.running and self.show_orb and self.orb.isVisible()):
+            self._orb_anim_timer.stop()
+            return
+        self._pulse_phase += 0.28
+        self.orb.update_state(
+            online=self.internet_online,
+            auto_enabled=self.auto_enabled,
+            hotspot_state=self.hotspot_state,
+            has_shutdown=self.shutdown_target is not None,
+            pomo_phase=self.pomodoro.phase,
+            pomo_running=self.pomodoro.running,
+            pomo_progress=self.pomodoro.progress(),
+            pomo_label=self.pomodoro.format_orb_label(),
+            pulse_phase=self._pulse_phase,
+        )
+
+    def _on_pomo_toggle(self) -> None:
+        self.pomodoro.start_or_toggle()
+        self.sound.play("confirm" if self.pomodoro.running else "tap")
+        self._sync_ui()
+
+    def _on_pomo_skip(self) -> None:
+        if not self.pomodoro.is_active():
+            return
+        self.pomodoro.skip()
+        self.sound.play("tap")
+        self._sync_ui()
+
+    def _on_pomo_reset(self) -> None:
+        self.pomodoro.reset()
+        self.sound.play("cancel")
+        self._sync_ui()
+
+    def _on_pomo_cfg_changed(self, _val: object = None) -> None:
+        p = self.panel
+        self.pomodoro.update_config(
+            PomodoroConfig(
+                focus_min=p.spin_pomo_focus.value(),
+                short_break_min=p.spin_pomo_short.value(),
+                long_break_min=p.spin_pomo_long.value(),
+                rounds_before_long=p.spin_pomo_rounds.value(),
+                auto_next=p.switch_pomo_auto.isChecked(),
+            )
+        )
+        self._save_config()
+        self._sync_ui()
+
+    def _sync_pomodoro_ui(self) -> None:
+        ev = self.pomodoro.tick()
+        if ev is not None:
+            self.sound.play("focus_done" if ev.completed_phase == "focus" else "break_done")
+            self._save_config()
+
+        pm = self.pomodoro
+        p = self.panel
+        p.lbl_pomo_time.setText(pm.format_mmss())
+        p.lbl_pomo_state.setText(pm.phase_label())
+        p.lbl_pomo_today.setText(f"今日 {pm.completed_today}")
+        p.pomo_bar.setValue(int(round(pm.progress() * 1000)) if pm.is_active() else 0)
+        p.btn_pomo_toggle.setText("暂停" if pm.running else ("继续" if pm.is_active() else "开始"))
+        p.btn_pomo_skip.setEnabled(pm.is_active())
+        p.btn_pomo_reset.setEnabled(pm.is_active())
+
+        style_key = (pm.phase, pm.running)
+        if style_key != self._pomo_style_key:
+            self._pomo_style_key = style_key
+            if pm.phase in ("short_break", "long_break"):
+                btn_obj, bar_hex, state_hex = "SoftTealBtn", "#14B8A6", "#0F766E"
+            elif pm.phase == "focus" and pm.running:
+                btn_obj, bar_hex, state_hex = "SoftOrangeBtn", "#F97316", "#EA580C"
+            else:
+                btn_obj, bar_hex, state_hex = "SoftOrangeBtn", "#94A3B8", "#64748B"
+            p.btn_pomo_toggle.setObjectName(btn_obj)
+            p.btn_pomo_toggle.style().unpolish(p.btn_pomo_toggle)
+            p.btn_pomo_toggle.style().polish(p.btn_pomo_toggle)
+            p.pomo_bar.setStyleSheet(
+                f"QProgressBar#PomoBar {{ background-color: #E2E8F0; border: none; border-radius: 2px; }}"
+                f"QProgressBar#PomoBar::chunk {{ background-color: {bar_hex}; border-radius: 2px; }}"
+            )
+            p.lbl_pomo_state.setStyleSheet(f"color: {state_hex}; font-size: 11px;")
+
+        need_anim = pm.running and self.show_orb and self.orb.isVisible()
+        if need_anim and not self._orb_anim_timer.isActive():
+            self._orb_anim_timer.start()
+        elif not need_anim and self._orb_anim_timer.isActive():
+            self._orb_anim_timer.stop()
+
     def _sync_ui(self) -> None:
         now = datetime.now()
         self._check_shutdown_trigger(now)
+        self._sync_pomodoro_ui()
 
         self.orb.update_state(
             online=self.internet_online,
             auto_enabled=self.auto_enabled,
             hotspot_state=self.hotspot_state,
             has_shutdown=self.shutdown_target is not None,
+            pomo_phase=self.pomodoro.phase,
+            pomo_running=self.pomodoro.running,
+            pomo_progress=self.pomodoro.progress(),
+            pomo_label=self.pomodoro.format_orb_label(),
+            pulse_phase=self._pulse_phase,
         )
 
         # 更新顶栏简洁状态
@@ -2336,6 +2805,8 @@ class DesktopWidgetApp:
                 self.tray.setIcon(build_tray_icon(*icon_key))
             if self.hotspot_state == "On" and self.hotspot_clients > 0:
                 tooltip += f"\n热点已连接 {self.hotspot_clients} 台设备"
+            if self.pomodoro.is_active():
+                tooltip += f"\n番茄 {self.pomodoro.phase_label()} · 剩余 {self.pomodoro.format_mmss()}"
             self.tray.setToolTip(tooltip)
 
     def _setup_ipc_server(self) -> None:
@@ -2369,6 +2840,7 @@ class DesktopWidgetApp:
         if getattr(self, "_net_listener", None) is not None:
             self._net_listener.stop()
         self._ui_timer.stop()
+        self._orb_anim_timer.stop()
         self._save_config()
         if self._ipc_server is not None:
             self._ipc_server.close()
