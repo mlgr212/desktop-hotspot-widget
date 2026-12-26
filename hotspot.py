@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import re
 import socket
 import subprocess
 import threading
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Literal
 
 HotspotState = Literal["On", "Off", "InTransition", "Unknown"]
@@ -47,6 +48,18 @@ function Get-TargetProfile {
 """
 
 
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+@dataclass
+class HotspotClient:
+    """已连接到移动热点的客户端设备信息。"""
+
+    name: str
+    ip: str = ""
+    mac: str = ""
+
+
 @dataclass
 class HotspotStatus:
     """热点状态查询或操作结果。"""
@@ -55,6 +68,28 @@ class HotspotStatus:
     state: HotspotState
     message: str = ""
     clients: int = 0
+    clients_detail: list[HotspotClient] = field(default_factory=list)
+
+
+def parse_hotspot_client(raw: str) -> HotspotClient | None:
+    """解析 `mac|host1,host2` 格式的 WinRT 客户端条目。"""
+    if "|" in raw:
+        mac_part, hosts_part = raw.split("|", 1)
+    else:
+        mac_part, hosts_part = raw, ""
+    mac = mac_part.strip()
+    name = ""
+    ip = ""
+    for token in (part.strip() for part in hosts_part.split(",") if part.strip()):
+        if _IPV4_RE.match(token):
+            if not ip:
+                ip = token
+        elif ":" not in token:
+            if not name:
+                name = token
+    if not name and not ip and not mac:
+        return None
+    return HotspotClient(name=name or ip or mac, ip=ip, mac=mac)
 
 
 def _run_powershell(script: str, timeout: int = 12) -> tuple[int, str, str]:
@@ -211,7 +246,7 @@ def is_internet_connected(timeout: float = 1.5) -> bool:
 
 
 def get_hotspot_status() -> HotspotStatus:
-    """查询当前 Windows 移动热点开关状态。"""
+    """查询当前 Windows 移动热点开关状态及已连接设备详情。"""
     script = _PS_COMMON + r"""
 $p = Get-TargetProfile
 if ($null -eq $p) {
@@ -219,8 +254,17 @@ if ($null -eq $p) {
     exit 0
 }
 $tm = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
-Write-Output ('STATE:' + $tm.TetheringOperationalState)
+$st = $tm.TetheringOperationalState
+Write-Output ('STATE:' + $st)
 Write-Output ('CLIENTS:' + $tm.ClientCount)
+if ($st -eq 'On' -and $tm.ClientCount -gt 0) {
+    try {
+        foreach ($c in $tm.GetTetheringClients()) {
+            $hosts = ($c.HostNames | ForEach-Object { $_.DisplayName }) -join ','
+            Write-Output ('CLIENT:' + $c.MacAddress + '|' + $hosts)
+        }
+    } catch {}
+}
 """
     try:
         code, out, err = _run_powershell(script, timeout=10)
@@ -233,6 +277,7 @@ Write-Output ('CLIENTS:' + $tm.ClientCount)
         return HotspotStatus(ok=False, state="Unknown", message=_friendly_error(err or out))
 
     clients = 0
+    clients_detail: list[HotspotClient] = []
     raw_state = None
     for line in out.splitlines():
         if line.startswith("CLIENTS:"):
@@ -240,6 +285,10 @@ Write-Output ('CLIENTS:' + $tm.ClientCount)
                 clients = max(0, int(line.split(":", 1)[1].strip()))
             except ValueError:
                 clients = 0
+        elif line.startswith("CLIENT:"):
+            parsed = parse_hotspot_client(line.split(":", 1)[1].strip())
+            if parsed is not None:
+                clients_detail.append(parsed)
         elif line.startswith("STATE:"):
             raw_state = line.split(":", 1)[1].strip()
 
@@ -247,7 +296,12 @@ Write-Output ('CLIENTS:' + $tm.ClientCount)
         if raw_state == "NO_PROFILE":
             return HotspotStatus(ok=False, state="Unknown", message="未检测到可用网络配置文件")
         if raw_state in ("On", "Off", "InTransition"):
-            return HotspotStatus(ok=True, state=raw_state, clients=clients)  # type: ignore[arg-type]
+            return HotspotStatus(
+                ok=True,
+                state=raw_state,  # type: ignore[arg-type]
+                clients=max(clients, len(clients_detail)),
+                clients_detail=clients_detail if raw_state == "On" else [],
+            )
         return HotspotStatus(ok=True, state="Unknown", message=f"热点状态: {raw_state}", clients=clients)
 
     return HotspotStatus(ok=False, state="Unknown", message="未能解析热点状态")
