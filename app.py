@@ -19,6 +19,7 @@ from PyQt5 import QtCore, QtGui, QtNetwork, QtWidgets
 from PyQt5.QtMultimedia import QSoundEffect
 
 from autostart import is_autostart_enabled, set_autostart
+from control_panel import ControlCenterPanel, _draw_pause, _draw_play, _force_foreground
 from hotspot import (
     HotspotClient,
     HotspotState,
@@ -583,1260 +584,6 @@ def build_tray_icon(
     return icon
 
 
-PANEL_CARD_WIDTH = 296
-PANEL_CARD_HEIGHT = 296
-PANEL_MARGIN = 12
-
-
-def _force_foreground(widget: QtWidgets.QWidget) -> None:
-    """在 Windows 后台托盘进程中可靠地将弹窗切换为前台焦点。"""
-    widget.activateWindow()
-    if sys.platform == "win32":
-        try:
-            user32 = ctypes.WinDLL("user32", use_last_error=True)
-            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-            user32.SetForegroundWindow.restype = ctypes.c_bool
-            user32.SetForegroundWindow(int(widget.winId()))
-        except Exception:
-            pass
-
-
-class _ChevronComboBox(QtWidgets.QComboBox):
-    """带矢量下拉箭头的圆角下拉框，避免 QSS 覆盖掉系统箭头。"""
-
-    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        super().paintEvent(event)
-        p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing)
-        color = QtGui.QColor("#64748B" if self.isEnabled() else "#CBD5E1")
-        pen = QtGui.QPen(color, 1.5)
-        pen.setCapStyle(QtCore.Qt.RoundCap)
-        pen.setJoinStyle(QtCore.Qt.RoundJoin)
-        p.setPen(pen)
-        cx = self.width() - 12
-        cy = self.height() / 2.0
-        path = QtGui.QPainterPath()
-        path.moveTo(cx - 3.5, cy - 1.5)
-        path.lineTo(cx, cy + 2.0)
-        path.lineTo(cx + 3.5, cy - 1.5)
-        p.drawPath(path)
-        p.end()
-
-
-class UnifiedPanel(QtWidgets.QWidget):
-    """统一固定尺寸（卡片 296×296）三页控制中心：快捷（滚轮） | 通用 | 策略。"""
-
-    PAGE_QUICK = 0
-    PAGE_GENERAL = 1
-    PAGE_POLICY = 2
-    PAGE_WIFI = 3
-    PAGE_DEVICES = 4
-    PAGE_POMO_CFG = 5
-
-    closed = QtCore.pyqtSignal()
-    wifiRuleSaved = QtCore.pyqtSignal()
-    refreshDevicesRequested = QtCore.pyqtSignal()
-
-    def __init__(self, show_orb_row: bool = True, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._was_active = False
-        self._devices_return_tab = 0
-        self.setFocusPolicy(QtCore.Qt.StrongFocus)
-        self.setWindowFlags(
-            QtCore.Qt.FramelessWindowHint
-            | QtCore.Qt.WindowStaysOnTopHint
-            | QtCore.Qt.Tool
-            | QtCore.Qt.NoDropShadowWindowHint
-        )
-        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-
-        outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN)
-
-        self.card = QtWidgets.QFrame(self)
-        self.card.setObjectName("Card")
-        self.card.setFixedSize(PANEL_CARD_WIDTH, PANEL_CARD_HEIGHT)
-        outer.addWidget(self.card)
-
-        shadow = QtWidgets.QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(22)
-        shadow.setOffset(0, 5)
-        shadow.setColor(QtGui.QColor(15, 23, 42, 36))
-        self.card.setGraphicsEffect(shadow)
-
-        root = QtWidgets.QVBoxLayout(self.card)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(9)
-
-        # === 统一顶栏：状态指示 + 连接设备胶囊 ===
-        hdr = QtWidgets.QHBoxLayout()
-        hdr.setSpacing(6)
-        self.dot_net = QtWidgets.QLabel("●")
-        self.dot_net.setObjectName("StatusDot")
-        hdr.addWidget(self.dot_net)
-        self.lbl_status = QtWidgets.QLabel("检测中...")
-        self.lbl_status.setObjectName("HeaderStatus")
-        hdr.addWidget(self.lbl_status)
-        hdr.addStretch(1)
-        self.lbl_badge = QtWidgets.QPushButton("")
-        self.lbl_badge.setObjectName("HeaderBadge")
-        self.lbl_badge.setCursor(QtCore.Qt.PointingHandCursor)
-        self.lbl_badge.setToolTip("点击查看已连接设备详情")
-        self.lbl_badge.setFixedHeight(22)
-        self.lbl_badge.hide()
-        hdr.addWidget(self.lbl_badge)
-        root.addLayout(hdr)
-
-        # === 统一三段 TabBar：快捷 | 通用 | 策略 ===
-        tab_bar = QtWidgets.QFrame()
-        tab_bar.setObjectName("TabBar")
-        tab_bar.setFixedHeight(32)
-        tab_lay = QtWidgets.QHBoxLayout(tab_bar)
-        tab_lay.setContentsMargins(3, 3, 3, 3)
-        tab_lay.setSpacing(3)
-
-        self._tab_group = QtWidgets.QButtonGroup(self)
-        self._tab_group.setExclusive(True)
-
-        self.btn_tab_quick = self._make_tab_btn("快捷", True)
-        self.btn_tab_general = self._make_tab_btn("通用", False)
-        self.btn_tab_policy = self._make_tab_btn("策略", False)
-        for idx, btn in enumerate((self.btn_tab_quick, self.btn_tab_general, self.btn_tab_policy)):
-            self._tab_group.addButton(btn, idx)
-            tab_lay.addWidget(btn, 1)
-        root.addWidget(tab_bar)
-
-        # === 固定内容槽（6 页：快捷 / 通用 / 策略 / Wi-Fi 子页 / 设备详情子页 / 番茄设置子页） ===
-        self.stack = QtWidgets.QStackedWidget()
-        self.stack.addWidget(self._build_quick_page())
-        self.stack.addWidget(self._build_general_page(show_orb_row))
-        self.stack.addWidget(self._build_policy_page())
-        self.stack.addWidget(self._build_wifi_subpage())
-        self.stack.addWidget(self._build_devices_subpage())
-        self.stack.addWidget(self._build_pomo_cfg_page())
-        root.addWidget(self.stack, 1)
-
-        self._tab_group.buttonClicked[int].connect(self.set_tab)
-        self.lbl_badge.clicked.connect(self._open_devices_subpage)
-        self.btn_cfg_wifi.clicked.connect(lambda: self.set_tab(self.PAGE_WIFI))
-        self.btn_wifi_back.clicked.connect(lambda: self.set_tab(self.PAGE_POLICY))
-        self.btn_wifi_save.clicked.connect(self._on_wifi_save_clicked)
-        self.btn_devices_back.clicked.connect(lambda: self.set_tab(self._devices_return_tab))
-        self.btn_devices_refresh.clicked.connect(self.refreshDevicesRequested.emit)
-        self.btn_cfg_pomo.clicked.connect(lambda: self.set_tab(self.PAGE_POMO_CFG))
-        self.btn_pomo_back.clicked.connect(lambda: self.set_tab(self.PAGE_QUICK))
-
-        self._apply_styles()
-        self.setFixedSize(
-            PANEL_CARD_WIDTH + PANEL_MARGIN * 2,
-            PANEL_CARD_HEIGHT + PANEL_MARGIN * 2,
-        )
-
-    def _make_tab_btn(self, text: str, checked: bool) -> QtWidgets.QPushButton:
-        btn = QtWidgets.QPushButton(text)
-        btn.setObjectName("TabBtn")
-        btn.setCheckable(True)
-        btn.setChecked(checked)
-        btn.setFixedHeight(26)
-        btn.setCursor(QtCore.Qt.PointingHandCursor)
-        return btn
-
-    def _make_time_spin(self, max_val: int, default_val: int) -> QtWidgets.QSpinBox:
-        spin = QtWidgets.QSpinBox()
-        spin.setObjectName("TimeSpin")
-        spin.setRange(0, max_val)
-        spin.setValue(default_val)
-        spin.setWrapping(True)
-        spin.setAlignment(QtCore.Qt.AlignCenter)
-        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
-        spin.setFixedSize(38, 28)
-        return spin
-
-    def _make_switch_row(
-        self,
-        text: str,
-        switch: ToggleSwitch,
-        tag: str = "",
-        tooltip: str = "",
-    ) -> QtWidgets.QHBoxLayout:
-        row = QtWidgets.QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        lbl = QtWidgets.QLabel(text)
-        lbl.setObjectName("SettingsItem")
-        if tooltip:
-            lbl.setToolTip(tooltip)
-        row.addWidget(lbl)
-        if tag:
-            lbl_tag = QtWidgets.QLabel(tag)
-            lbl_tag.setObjectName("SettingsTag")
-            if tooltip:
-                lbl_tag.setToolTip(tooltip)
-            row.addWidget(lbl_tag)
-        row.addStretch(1)
-        row.addWidget(switch)
-        return row
-
-    def _make_divider(self, vertical: bool = False) -> QtWidgets.QFrame:
-        line = QtWidgets.QFrame()
-        line.setObjectName("SettingsDivider")
-        if vertical:
-            line.setFixedWidth(1)
-        else:
-            line.setFixedHeight(1)
-        return line
-
-    def _build_quick_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        outer_lay = QtWidgets.QVBoxLayout(page)
-        outer_lay.setContentsMargins(0, 0, 0, 0)
-        outer_lay.setSpacing(0)
-
-        self.quick_scroll = QtWidgets.QScrollArea()
-        self.quick_scroll.setObjectName("QuickScroll")
-        self.quick_scroll.setWidgetResizable(True)
-        self.quick_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.quick_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-
-        host = QtWidgets.QWidget()
-        host.setObjectName("QuickScrollHost")
-        lay = QtWidgets.QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 6, 2)
-        lay.setSpacing(9)
-
-        # 热点卡片（极简：标题 + 可选策略说明 + 开启/关闭按钮）
-        sec_hs = QtWidgets.QFrame()
-        sec_hs.setObjectName("Section")
-        hs_lay = QtWidgets.QVBoxLayout(sec_hs)
-        hs_lay.setContentsMargins(12, 12, 12, 12)
-        hs_lay.setSpacing(9)
-
-        hs_top = QtWidgets.QHBoxLayout()
-        hs_top.setSpacing(6)
-        lbl_hs = QtWidgets.QLabel("移动热点")
-        lbl_hs.setObjectName("SectionTitle")
-        hs_top.addWidget(lbl_hs)
-        hs_top.addStretch(1)
-        self.lbl_hs_info = QtWidgets.QLabel("")
-        self.lbl_hs_info.setObjectName("SubHint")
-        self.lbl_hs_info.hide()
-        hs_top.addWidget(self.lbl_hs_info)
-        hs_lay.addLayout(hs_top)
-
-        btn_row = QtWidgets.QHBoxLayout()
-        btn_row.setSpacing(8)
-        self.btn_open_hs = QtWidgets.QPushButton("开启")
-        self.btn_open_hs.setObjectName("SoftBlueBtn")
-        self.btn_open_hs.setFixedHeight(36)
-        self.btn_open_hs.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_close_hs = QtWidgets.QPushButton("关闭")
-        self.btn_close_hs.setObjectName("SoftRedBtn")
-        self.btn_close_hs.setFixedHeight(36)
-        self.btn_close_hs.setCursor(QtCore.Qt.PointingHandCursor)
-        btn_row.addWidget(self.btn_open_hs, 1)
-        btn_row.addWidget(self.btn_close_hs, 1)
-        hs_lay.addLayout(btn_row)
-        lay.addWidget(sec_hs)
-
-        # 定时关机卡片（极简：标题 + 状态 + 时间输入与操作按钮）
-        sec_sd = QtWidgets.QFrame()
-        sec_sd.setObjectName("Section")
-        sd_lay = QtWidgets.QVBoxLayout(sec_sd)
-        sd_lay.setContentsMargins(12, 12, 12, 12)
-        sd_lay.setSpacing(9)
-
-        sd_top = QtWidgets.QHBoxLayout()
-        lbl_sd = QtWidgets.QLabel("定时关机")
-        lbl_sd.setObjectName("SectionTitle")
-        sd_top.addWidget(lbl_sd)
-        sd_top.addStretch(1)
-        self.lbl_shutdown = QtWidgets.QLabel("未设定")
-        self.lbl_shutdown.setObjectName("SubHint")
-        sd_top.addWidget(self.lbl_shutdown)
-        sd_lay.addLayout(sd_top)
-
-        sd_row = QtWidgets.QHBoxLayout()
-        sd_row.setSpacing(4)
-        self.spin_hour = self._make_time_spin(23, 23)
-        self.spin_hour.setFixedSize(40, 32)
-        sd_row.addWidget(self.spin_hour)
-        colon = QtWidgets.QLabel(":")
-        colon.setObjectName("Colon")
-        sd_row.addWidget(colon)
-        self.spin_min = self._make_time_spin(59, 30)
-        self.spin_min.setFixedSize(40, 32)
-        sd_row.addWidget(self.spin_min)
-        sd_row.addStretch(1)
-
-        self.btn_set_sd = QtWidgets.QPushButton("设定")
-        self.btn_set_sd.setObjectName("PrimaryBtn")
-        self.btn_set_sd.setFixedSize(54, 32)
-        self.btn_set_sd.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_cancel_sd = QtWidgets.QPushButton("取消")
-        self.btn_cancel_sd.setObjectName("MutedBtn")
-        self.btn_cancel_sd.setFixedSize(50, 32)
-        self.btn_cancel_sd.setCursor(QtCore.Qt.PointingHandCursor)
-        sd_row.addWidget(self.btn_set_sd)
-        sd_row.addWidget(self.btn_cancel_sd)
-        sd_lay.addLayout(sd_row)
-        lay.addWidget(sec_sd)
-
-        # 番茄时钟小卡片（滚轮下拉可见，与热点 / 关机样式统一）
-        sec_pomo = QtWidgets.QFrame()
-        sec_pomo.setObjectName("Section")
-        pomo_lay = QtWidgets.QVBoxLayout(sec_pomo)
-        pomo_lay.setContentsMargins(12, 12, 12, 15)
-        pomo_lay.setSpacing(8)
-
-        pomo_top = QtWidgets.QHBoxLayout()
-        pomo_top.setSpacing(6)
-        lbl_pomo = QtWidgets.QLabel("番茄时钟")
-        lbl_pomo.setObjectName("SectionTitle")
-        pomo_top.addWidget(lbl_pomo)
-        self.btn_cfg_pomo = QtWidgets.QPushButton("设置 ›")
-        self.btn_cfg_pomo.setObjectName("MiniLinkBtn")
-        self.btn_cfg_pomo.setFixedHeight(18)
-        self.btn_cfg_pomo.setCursor(QtCore.Qt.PointingHandCursor)
-        pomo_top.addWidget(self.btn_cfg_pomo)
-        pomo_top.addStretch(1)
-        self.lbl_pomo_state = QtWidgets.QLabel("未开始")
-        self.lbl_pomo_state.setObjectName("SubHint")
-        pomo_top.addWidget(self.lbl_pomo_state)
-        pomo_lay.addLayout(pomo_top)
-
-        pomo_row = QtWidgets.QHBoxLayout()
-        pomo_row.setSpacing(5)
-        self.lbl_pomo_time = QtWidgets.QLabel("25:00")
-        self.lbl_pomo_time.setObjectName("PomoTime")
-        pomo_row.addWidget(self.lbl_pomo_time)
-        pomo_row.addStretch(1)
-
-        self.btn_pomo_toggle = QtWidgets.QPushButton("开始")
-        self.btn_pomo_toggle.setObjectName("SoftOrangeBtn")
-        self.btn_pomo_toggle.setFixedSize(54, 32)
-        self.btn_pomo_toggle.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_pomo_skip = QtWidgets.QPushButton("跳过")
-        self.btn_pomo_skip.setObjectName("MutedBtn")
-        self.btn_pomo_skip.setFixedSize(46, 32)
-        self.btn_pomo_skip.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_pomo_reset = QtWidgets.QPushButton("重置")
-        self.btn_pomo_reset.setObjectName("MutedBtn")
-        self.btn_pomo_reset.setFixedSize(46, 32)
-        self.btn_pomo_reset.setCursor(QtCore.Qt.PointingHandCursor)
-        pomo_row.addWidget(self.btn_pomo_toggle)
-        pomo_row.addWidget(self.btn_pomo_skip)
-        pomo_row.addWidget(self.btn_pomo_reset)
-        pomo_lay.addLayout(pomo_row)
-
-        self.pomo_bar = QtWidgets.QProgressBar()
-        self.pomo_bar.setObjectName("PomoBar")
-        self.pomo_bar.setRange(0, 1000)
-        self.pomo_bar.setValue(0)
-        self.pomo_bar.setTextVisible(False)
-        self.pomo_bar.setFixedHeight(4)
-        pomo_lay.addWidget(self.pomo_bar)
-
-        lay.addWidget(sec_pomo)
-        lay.addStretch(1)
-
-        self.quick_scroll.setWidget(host)
-        outer_lay.addWidget(self.quick_scroll, 1)
-        return page
-
-    def _build_general_page(self, show_orb_row: bool) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
-
-        sec = QtWidgets.QFrame()
-        sec.setObjectName("Section")
-        sec_lay = QtWidgets.QVBoxLayout(sec)
-        sec_lay.setContentsMargins(14, 14, 14, 14)
-        sec_lay.setSpacing(12)
-
-        if show_orb_row:
-            self.switch_show_orb = ToggleSwitch(False)
-            sec_lay.addLayout(self._make_switch_row("显示桌面悬浮球", self.switch_show_orb))
-            sec_lay.addWidget(self._make_divider())
-        else:
-            self.switch_show_orb = ToggleSwitch(True)
-
-        self.switch_autostart = ToggleSwitch(False)
-        sec_lay.addLayout(self._make_switch_row("开机自启动", self.switch_autostart))
-        sec_lay.addWidget(self._make_divider())
-        self.switch_sound = ToggleSwitch(True)
-        sec_lay.addLayout(self._make_switch_row("操作提示音", self.switch_sound))
-        lay.addWidget(sec)
-
-        lay.addStretch(1)
-        self.lbl_general_note = QtWidgets.QLabel("")
-        self.lbl_general_note.setObjectName("FootHint")
-        self.lbl_general_note.setAlignment(QtCore.Qt.AlignCenter)
-        self.lbl_general_note.hide()
-        lay.addWidget(self.lbl_general_note)
-
-        self.btn_exit = QtWidgets.QPushButton("退出程序")
-        self.btn_exit.setObjectName("DangerItemBtn")
-        self.btn_exit.setFixedHeight(38)
-        self.btn_exit.setCursor(QtCore.Qt.PointingHandCursor)
-        lay.addWidget(self.btn_exit)
-        return page
-
-    def _build_policy_page(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-
-        # 热点策略卡片
-        sec_hs = QtWidgets.QFrame()
-        sec_hs.setObjectName("Section")
-        hs_lay = QtWidgets.QVBoxLayout(sec_hs)
-        hs_lay.setContentsMargins(12, 8, 12, 8)
-        hs_lay.setSpacing(6)
-
-        self.switch_auto = ToggleSwitch(True)
-        hs_lay.addLayout(self._make_switch_row("联网自动开热点", self.switch_auto))
-
-        rule_row = QtWidgets.QHBoxLayout()
-        rule_row.setSpacing(6)
-        self.rule_lbl = QtWidgets.QLabel("触发条件")
-        self.rule_lbl.setObjectName("SettingsItem")
-        rule_row.addWidget(self.rule_lbl)
-        self.btn_cfg_wifi = QtWidgets.QPushButton("配置 ›")
-        self.btn_cfg_wifi.setObjectName("MiniLinkBtn")
-        self.btn_cfg_wifi.setFixedHeight(20)
-        self.btn_cfg_wifi.setCursor(QtCore.Qt.PointingHandCursor)
-        self.btn_cfg_wifi.setToolTip("配置允许自动开热点的 Wi-Fi 列表")
-        self.btn_cfg_wifi.hide()
-        rule_row.addWidget(self.btn_cfg_wifi)
-        rule_row.addStretch(1)
-        self.combo_rule = _ChevronComboBox()
-        self.combo_rule.addItem("全部网络", "all")
-        self.combo_rule.addItem("仅插网线时", "ethernet_only")
-        self.combo_rule.addItem("仅指定 Wi-Fi", "ssid_list")
-        self.combo_rule.setFixedSize(124, 24)
-        rule_row.addWidget(self.combo_rule)
-        hs_lay.addLayout(rule_row)
-
-        hs_lay.addWidget(self._make_divider())
-        self.switch_battery = ToggleSwitch(True)
-        hs_lay.addLayout(
-            self._make_switch_row(
-                "低电自动关",
-                self.switch_battery,
-                tag="≤20%",
-                tooltip="电量低于或等于 20% 时自动关闭热点",
-            )
-        )
-        self.switch_idle = ToggleSwitch(True)
-        hs_lay.addLayout(
-            self._make_switch_row(
-                "无设备自动关",
-                self.switch_idle,
-                tag="15分钟",
-                tooltip="连续 15 分钟无设备连接时自动关闭热点",
-            )
-        )
-        lay.addWidget(sec_hs)
-
-        # 关机顺延卡片（左右双列，保持三页同高）
-        sec_sd = QtWidgets.QFrame()
-        sec_sd.setObjectName("Section")
-        sd_outer = QtWidgets.QVBoxLayout(sec_sd)
-        sd_outer.setContentsMargins(12, 7, 12, 8)
-        sd_outer.setSpacing(5)
-
-        lbl_sd = QtWidgets.QLabel("关机顺延")
-        lbl_sd.setObjectName("SectionTitle")
-        sd_outer.addWidget(lbl_sd)
-
-        col_row = QtWidgets.QHBoxLayout()
-        col_row.setSpacing(10)
-
-        left_box = QtWidgets.QHBoxLayout()
-        left_box.setSpacing(6)
-        lbl_fs = QtWidgets.QLabel("全屏")
-        lbl_fs.setObjectName("ItemCompact")
-        lbl_fs.setToolTip("前台有全屏应用时自动顺延定时关机")
-        self.switch_fullscreen = ToggleSwitch(True)
-        left_box.addWidget(lbl_fs)
-        left_box.addStretch(1)
-        left_box.addWidget(self.switch_fullscreen)
-        col_row.addLayout(left_box, 1)
-
-        vline = self._make_divider(vertical=True)
-        vline.setFixedHeight(18)
-        col_row.addWidget(vline)
-
-        right_box = QtWidgets.QHBoxLayout()
-        right_box.setSpacing(6)
-        lbl_mt = QtWidgets.QLabel("会议")
-        lbl_mt.setObjectName("ItemCompact")
-        lbl_mt.setToolTip("检测到会议软件运行时自动顺延定时关机")
-        self.switch_meeting = ToggleSwitch(False)
-        right_box.addWidget(lbl_mt)
-        right_box.addStretch(1)
-        right_box.addWidget(self.switch_meeting)
-        col_row.addLayout(right_box, 1)
-
-        sd_outer.addLayout(col_row)
-        lay.addWidget(sec_sd)
-        return page
-
-    def _build_wifi_subpage(self) -> QtWidgets.QWidget:
-        """选「仅指定 Wi-Fi」时在固定尺寸内切换子视图，不改变窗口大小。"""
-        page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(5)
-
-        sec = QtWidgets.QFrame()
-        sec.setObjectName("Section")
-        sec_lay = QtWidgets.QVBoxLayout(sec)
-        sec_lay.setContentsMargins(12, 7, 12, 8)
-        sec_lay.setSpacing(3)
-
-        sub_hdr = QtWidgets.QHBoxLayout()
-        self.btn_wifi_back = QtWidgets.QPushButton("‹ 返回策略")
-        self.btn_wifi_back.setObjectName("BackBtn")
-        self.btn_wifi_back.setFixedHeight(20)
-        self.btn_wifi_back.setCursor(QtCore.Qt.PointingHandCursor)
-        sub_hdr.addWidget(self.btn_wifi_back)
-        sub_hdr.addStretch(1)
-        lbl_mode = QtWidgets.QLabel("仅指定 Wi-Fi")
-        lbl_mode.setObjectName("AccentHint")
-        sub_hdr.addWidget(lbl_mode)
-        sec_lay.addLayout(sub_hdr)
-
-        sec_lay.addWidget(self._make_divider())
-
-        lbl_allow = QtWidgets.QLabel("允许自动开热点的 Wi-Fi")
-        lbl_allow.setObjectName("ItemCompact")
-        sec_lay.addWidget(lbl_allow)
-        self.edit_ssids = QtWidgets.QLineEdit()
-        self.edit_ssids.setPlaceholderText("多个用逗号分隔，如 Office, Lab")
-        self.edit_ssids.setFixedHeight(25)
-        sec_lay.addWidget(self.edit_ssids)
-
-        sec_lay.addSpacing(2)
-        lbl_ex = QtWidgets.QLabel("排除前缀")
-        lbl_ex.setObjectName("ItemCompact")
-        sec_lay.addWidget(lbl_ex)
-        self.edit_exclude = QtWidgets.QLineEdit()
-        self.edit_exclude.setPlaceholderText("如 iPhone, HUAWEI")
-        self.edit_exclude.setFixedHeight(25)
-        sec_lay.addWidget(self.edit_exclude)
-
-        lay.addWidget(sec)
-        lay.addStretch(1)
-        self.lbl_wifi_note = QtWidgets.QLabel("保存后立即按新规则重新判断")
-        self.lbl_wifi_note.setObjectName("FootHint")
-        self.lbl_wifi_note.setAlignment(QtCore.Qt.AlignCenter)
-        lay.addWidget(self.lbl_wifi_note)
-        lay.addStretch(1)
-
-        self.btn_wifi_save = QtWidgets.QPushButton("保存规则")
-        self.btn_wifi_save.setObjectName("PrimaryBtn")
-        self.btn_wifi_save.setFixedHeight(34)
-        self.btn_wifi_save.setCursor(QtCore.Qt.PointingHandCursor)
-        lay.addWidget(self.btn_wifi_save)
-        return page
-
-    def _build_devices_subpage(self) -> QtWidgets.QWidget:
-        """已连接设备详情子页（固定尺寸内滚动显示设备名 / IP / MAC）。"""
-        page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-
-        sec = QtWidgets.QFrame()
-        sec.setObjectName("Section")
-        sec_lay = QtWidgets.QVBoxLayout(sec)
-        sec_lay.setContentsMargins(10, 8, 10, 8)
-        sec_lay.setSpacing(6)
-
-        sub_hdr = QtWidgets.QHBoxLayout()
-        sub_hdr.setSpacing(6)
-        self.btn_devices_back = QtWidgets.QPushButton("‹ 返回")
-        self.btn_devices_back.setObjectName("BackBtn")
-        self.btn_devices_back.setFixedHeight(20)
-        self.btn_devices_back.setCursor(QtCore.Qt.PointingHandCursor)
-        sub_hdr.addWidget(self.btn_devices_back)
-        sub_hdr.addStretch(1)
-        self.lbl_devices_count = QtWidgets.QLabel("0 台已连接")
-        self.lbl_devices_count.setObjectName("SubHint")
-        sub_hdr.addWidget(self.lbl_devices_count)
-        self.btn_devices_refresh = QtWidgets.QPushButton("刷新")
-        self.btn_devices_refresh.setObjectName("MiniLinkBtn")
-        self.btn_devices_refresh.setFixedHeight(20)
-        self.btn_devices_refresh.setCursor(QtCore.Qt.PointingHandCursor)
-        sub_hdr.addWidget(self.btn_devices_refresh)
-        sec_lay.addLayout(sub_hdr)
-
-        sec_lay.addWidget(self._make_divider())
-
-        self.devices_scroll = QtWidgets.QScrollArea()
-        self.devices_scroll.setObjectName("DeviceScroll")
-        self.devices_scroll.setWidgetResizable(True)
-        self.devices_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.devices_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-
-        self._devices_container = QtWidgets.QWidget()
-        self._devices_container.setObjectName("DeviceListHost")
-        self._devices_list_lay = QtWidgets.QVBoxLayout(self._devices_container)
-        self._devices_list_lay.setContentsMargins(0, 2, 2, 2)
-        self._devices_list_lay.setSpacing(6)
-        self.devices_scroll.setWidget(self._devices_container)
-        sec_lay.addWidget(self.devices_scroll, 1)
-
-        lay.addWidget(sec, 1)
-        self.set_devices([], False)
-        return page
-
-    def _open_devices_subpage(self) -> None:
-        cur = self.stack.currentIndex()
-        if cur in (0, 1, 2):
-            self._devices_return_tab = cur
-        self.set_tab(self.PAGE_DEVICES)
-
-    def _make_pomo_spin(self, min_val: int, max_val: int, val: int) -> QtWidgets.QSpinBox:
-        spin = QtWidgets.QSpinBox()
-        spin.setObjectName("PomoSpin")
-        spin.setRange(min_val, max_val)
-        spin.setValue(val)
-        spin.setAlignment(QtCore.Qt.AlignCenter)
-        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
-        spin.setFixedSize(44, 24)
-        return spin
-
-    def _build_pomo_cfg_page(self) -> QtWidgets.QWidget:
-        """番茄时钟参数设置子页（同尺寸卡片内切换）。"""
-        page = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-
-        sec = QtWidgets.QFrame()
-        sec.setObjectName("Section")
-        sec_lay = QtWidgets.QVBoxLayout(sec)
-        sec_lay.setContentsMargins(14, 10, 14, 10)
-        sec_lay.setSpacing(6)
-
-        sub_hdr = QtWidgets.QHBoxLayout()
-        self.btn_pomo_back = QtWidgets.QPushButton("‹ 返回")
-        self.btn_pomo_back.setObjectName("BackBtn")
-        self.btn_pomo_back.setFixedHeight(20)
-        self.btn_pomo_back.setCursor(QtCore.Qt.PointingHandCursor)
-        sub_hdr.addWidget(self.btn_pomo_back)
-        sub_hdr.addStretch(1)
-        lbl_title = QtWidgets.QLabel("番茄设置")
-        lbl_title.setObjectName("SectionTitle")
-        sub_hdr.addWidget(lbl_title)
-        sub_hdr.addStretch(1)
-        self.lbl_pomo_today = QtWidgets.QLabel("今日 0")
-        self.lbl_pomo_today.setObjectName("SubHint")
-        sub_hdr.addWidget(self.lbl_pomo_today)
-        sec_lay.addLayout(sub_hdr)
-
-        sec_lay.addWidget(self._make_divider())
-
-        def add_spin_row(label: str, spin: QtWidgets.QSpinBox, unit: str) -> None:
-            row = QtWidgets.QHBoxLayout()
-            row.setSpacing(6)
-            lbl = QtWidgets.QLabel(label)
-            lbl.setObjectName("ItemCompact")
-            row.addWidget(lbl)
-            row.addStretch(1)
-            row.addWidget(spin)
-            u = QtWidgets.QLabel(unit)
-            u.setObjectName("SettingsTag")
-            u.setFixedWidth(26)
-            row.addWidget(u)
-            sec_lay.addLayout(row)
-
-        self.spin_pomo_focus = self._make_pomo_spin(1, 180, 25)
-        add_spin_row("专注时长", self.spin_pomo_focus, "分钟")
-        sec_lay.addWidget(self._make_divider())
-        self.spin_pomo_short = self._make_pomo_spin(1, 60, 5)
-        add_spin_row("短休时长", self.spin_pomo_short, "分钟")
-        sec_lay.addWidget(self._make_divider())
-        self.spin_pomo_long = self._make_pomo_spin(1, 90, 15)
-        add_spin_row("长休时长", self.spin_pomo_long, "分钟")
-        sec_lay.addWidget(self._make_divider())
-        self.spin_pomo_rounds = self._make_pomo_spin(1, 12, 4)
-        add_spin_row("长休周期", self.spin_pomo_rounds, "轮")
-        sec_lay.addWidget(self._make_divider())
-        auto_row = QtWidgets.QHBoxLayout()
-        auto_lbl = QtWidgets.QLabel("自动进入下一段")
-        auto_lbl.setObjectName("ItemCompact")
-        auto_row.addWidget(auto_lbl)
-        auto_row.addStretch(1)
-        self.switch_pomo_auto = ToggleSwitch(False)
-        auto_row.addWidget(self.switch_pomo_auto)
-        sec_lay.addLayout(auto_row)
-
-        lay.addWidget(sec, 1)
-        return page
-        self.refreshDevicesRequested.emit()
-
-    def set_devices(self, devices: list[HotspotClient], hotspot_on: bool) -> None:
-        while self._devices_list_lay.count():
-            item = self._devices_list_lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-
-        if not hotspot_on:
-            self.lbl_devices_count.setText("热点未开启")
-            empty = QtWidgets.QLabel("热点未开启")
-            empty.setObjectName("FootHint")
-            empty.setAlignment(QtCore.Qt.AlignCenter)
-            self._devices_list_lay.addStretch(1)
-            self._devices_list_lay.addWidget(empty)
-            self._devices_list_lay.addStretch(1)
-            return
-
-        self.lbl_devices_count.setText(f"{len(devices)} 台已连接")
-        if not devices:
-            empty = QtWidgets.QLabel("当前没有设备连接")
-            empty.setObjectName("FootHint")
-            empty.setAlignment(QtCore.Qt.AlignCenter)
-            self._devices_list_lay.addStretch(1)
-            self._devices_list_lay.addWidget(empty)
-            self._devices_list_lay.addStretch(1)
-            return
-
-        for dev in devices:
-            row = QtWidgets.QPushButton()
-            row.setObjectName("DeviceRow")
-            row.setCursor(QtCore.Qt.PointingHandCursor)
-            row.setFixedHeight(42)
-            copy_val = dev.ip or dev.mac
-            row.setToolTip(f"名称：{dev.name}\nIP：{dev.ip or '-'}\nMAC：{dev.mac or '-'}\n点击复制 {copy_val}")
-            row_lay = QtWidgets.QVBoxLayout(row)
-            row_lay.setContentsMargins(9, 5, 9, 5)
-            row_lay.setSpacing(1)
-
-            top = QtWidgets.QHBoxLayout()
-            top.setContentsMargins(0, 0, 0, 0)
-            top.setSpacing(6)
-            lbl_name = QtWidgets.QLabel(dev.name)
-            lbl_name.setObjectName("DeviceName")
-            lbl_name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-            top.addWidget(lbl_name, 1)
-            if dev.ip:
-                lbl_ip = QtWidgets.QLabel(dev.ip)
-                lbl_ip.setObjectName("DeviceIP")
-                top.addWidget(lbl_ip)
-            row_lay.addLayout(top)
-
-            if dev.mac:
-                lbl_mac = QtWidgets.QLabel(dev.mac)
-                lbl_mac.setObjectName("DeviceMac")
-                row_lay.addWidget(lbl_mac)
-
-            if copy_val:
-                row.clicked.connect(lambda _checked=False, val=copy_val: self._copy_device_value(val))
-            self._devices_list_lay.addWidget(row)
-        self._devices_list_lay.addStretch(1)
-
-    def _copy_device_value(self, value: str) -> None:
-        cb = QtWidgets.QApplication.clipboard()
-        if cb is not None:
-            cb.setText(value)
-        self.lbl_devices_count.setText("已复制")
-        QtCore.QTimer.singleShot(
-            1200,
-            lambda: self.lbl_devices_count.setText(
-                f"{self._device_card_count()} 台已连接"
-            ),
-        )
-
-    def _device_card_count(self) -> int:
-        count = 0
-        for i in range(self._devices_list_lay.count()):
-            w = self._devices_list_lay.itemAt(i).widget()
-            if isinstance(w, QtWidgets.QPushButton) and w.objectName() == "DeviceRow":
-                count += 1
-        return count
-
-    def _on_wifi_save_clicked(self) -> None:
-        self.wifiRuleSaved.emit()
-        self.set_tab(2)
-
-    def current_tab(self) -> int:
-        return self.stack.currentIndex()
-
-    def set_tab(self, index: int) -> None:
-        idx = max(0, min(self.PAGE_POMO_CFG, index))
-        self.stack.setCurrentIndex(idx)
-        if idx == self.PAGE_WIFI:
-            tab_active = self.PAGE_POLICY
-        elif idx == self.PAGE_DEVICES:
-            tab_active = self._devices_return_tab
-        elif idx == self.PAGE_POMO_CFG:
-            tab_active = self.PAGE_QUICK
-        else:
-            tab_active = idx
-        self.btn_tab_quick.setChecked(tab_active == self.PAGE_QUICK)
-        self.btn_tab_general.setChecked(tab_active == self.PAGE_GENERAL)
-        self.btn_tab_policy.setChecked(tab_active == self.PAGE_POLICY)
-        if idx == self.PAGE_GENERAL:
-            self.lbl_general_note.setText("")
-            self.lbl_general_note.hide()
-        elif idx == self.PAGE_WIFI:
-            self.lbl_wifi_note.setText("保存后立即按新规则重新判断")
-
-    def set_rule_enabled(self, enabled: bool) -> None:
-        self.rule_lbl.setEnabled(enabled)
-        self.btn_cfg_wifi.setEnabled(enabled)
-        self.combo_rule.setEnabled(enabled)
-        self.edit_ssids.setEnabled(enabled)
-        self.edit_exclude.setEnabled(enabled)
-        self.btn_wifi_save.setEnabled(enabled)
-
-    def set_wifi_config_visible(self, visible: bool) -> None:
-        self.btn_cfg_wifi.setVisible(visible)
-
-    def set_hint(self, text: str) -> None:
-        idx = self.stack.currentIndex()
-        if idx == 1:
-            if text:
-                self.lbl_general_note.setText(text)
-                self.lbl_general_note.show()
-            else:
-                self.lbl_general_note.hide()
-        elif idx == 3 and text:
-            self.lbl_wifi_note.setText(text)
-
-    def show_at(self, global_pos: QtCore.QPoint, tab: int = 1) -> None:
-        self._was_active = False
-        self.set_tab(tab)
-        pw, ph = self.width(), self.height()
-        screen = QtWidgets.QApplication.desktop().availableGeometry(global_pos)
-        px = global_pos.x() - pw // 2
-        if global_pos.y() > screen.bottom():
-            py = screen.bottom() - ph - 26
-        else:
-            py = global_pos.y() - ph - 20
-        if py < screen.top() + 8:
-            py = global_pos.y() + 10
-        px = max(screen.left() + 8, min(px, screen.right() - pw - 8))
-        py = max(screen.top() + 8, min(py, screen.bottom() - ph - 8))
-        self.move(px, py)
-        self.show()
-        self.raise_()
-        _force_foreground(self)
-        self.setFocus()
-
-    def hideEvent(self, event: QtGui.QHideEvent) -> None:
-        self._was_active = False
-        super().hideEvent(event)
-
-    def changeEvent(self, event: QtCore.QEvent) -> None:
-        if event.type() == QtCore.QEvent.ActivationChange:
-            if self.isActiveWindow():
-                self._was_active = True
-            elif self._was_active:
-                self._was_active = False
-                self.closed.emit()
-        super().changeEvent(event)
-
-    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
-        if event.key() == QtCore.Qt.Key_Escape:
-            cur = self.stack.currentIndex()
-            if cur == self.PAGE_WIFI:
-                self.set_tab(self.PAGE_POLICY)
-            elif cur == self.PAGE_DEVICES:
-                self.set_tab(self._devices_return_tab)
-            elif cur == self.PAGE_POMO_CFG:
-                self.set_tab(self.PAGE_QUICK)
-            else:
-                self.closed.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def _apply_styles(self) -> None:
-        self.setStyleSheet(
-            f"""
-            * {{
-                font-family: "{FONT_FAMILY}";
-            }}
-            QFrame#Card {{
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 16px;
-            }}
-            QFrame#Section {{
-                background-color: #F8FAFC;
-                border: 1px solid #F1F5F9;
-                border-radius: 12px;
-            }}
-            QFrame#SettingsDivider {{
-                background-color: #EAEEF4;
-                border: none;
-            }}
-            QLabel#StatusDot {{
-                font-size: 9px;
-                color: #94A3B8;
-            }}
-            QLabel#HeaderStatus {{
-                font-size: 12px;
-                font-weight: 600;
-                color: #0F172A;
-            }}
-            QPushButton#HeaderBadge {{
-                font-size: 11px;
-                color: #2563EB;
-                background-color: #EFF6FF;
-                border: none;
-                border-radius: 11px;
-                padding: 0 9px;
-                outline: none;
-            }}
-            QPushButton#HeaderBadge:hover {{
-                background-color: #DBEAFE;
-            }}
-            QScrollArea#DeviceScroll, QWidget#DeviceListHost,
-            QScrollArea#QuickScroll, QWidget#QuickScrollHost {{
-                background-color: transparent;
-                border: none;
-            }}
-            QScrollArea#DeviceScroll QScrollBar:vertical,
-            QScrollArea#QuickScroll QScrollBar:vertical {{
-                background: transparent;
-                width: 4px;
-                margin: 2px 0;
-            }}
-            QScrollArea#DeviceScroll QScrollBar::handle:vertical,
-            QScrollArea#QuickScroll QScrollBar::handle:vertical {{
-                background: #CBD5E1;
-                border-radius: 2px;
-                min-height: 20px;
-            }}
-            QScrollArea#DeviceScroll QScrollBar::add-line:vertical,
-            QScrollArea#DeviceScroll QScrollBar::sub-line:vertical,
-            QScrollArea#QuickScroll QScrollBar::add-line:vertical,
-            QScrollArea#QuickScroll QScrollBar::sub-line:vertical {{
-                height: 0px;
-            }}
-            QPushButton#DeviceRow {{
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 9px;
-                text-align: left;
-                outline: none;
-            }}
-            QPushButton#DeviceRow:hover {{
-                border: 1px solid #BFDBFE;
-                background-color: #F8FBFF;
-            }}
-            QLabel#DeviceName {{
-                font-size: 12px;
-                font-weight: 600;
-                color: #0F172A;
-            }}
-            QLabel#DeviceIP {{
-                font-size: 11px;
-                color: #475569;
-            }}
-            QLabel#DeviceMac {{
-                font-size: 10px;
-                color: #94A3B8;
-            }}
-            QFrame#TabBar {{
-                background-color: #F1F5F9;
-                border-radius: 10px;
-            }}
-            QPushButton#TabBtn {{
-                background-color: transparent;
-                color: #64748B;
-                border: 1px solid transparent;
-                border-radius: 7px;
-                font-size: 12px;
-                font-weight: 500;
-                outline: none;
-            }}
-            QPushButton#TabBtn:hover {{
-                color: #0F172A;
-            }}
-            QPushButton#TabBtn:checked {{
-                background-color: #FFFFFF;
-                color: #0F172A;
-                font-weight: 600;
-                border: 1px solid #E2E8F0;
-            }}
-            QLabel#SectionTitle {{
-                font-size: 12px;
-                font-weight: 600;
-                color: #334155;
-            }}
-            QLabel#SettingsItem {{
-                font-size: 13px;
-                color: #0F172A;
-            }}
-            QLabel#SettingsItem:disabled {{
-                color: #94A3B8;
-            }}
-            QLabel#ItemCompact {{
-                font-size: 12px;
-                color: #0F172A;
-            }}
-            QLabel#SettingsTag {{
-                font-size: 11px;
-                color: #94A3B8;
-                padding-top: 1px;
-            }}
-            QLabel#SubHint {{
-                font-size: 11px;
-                color: #94A3B8;
-            }}
-            QLabel#AccentHint {{
-                font-size: 11px;
-                font-weight: 600;
-                color: #2563EB;
-            }}
-            QLabel#FootHint {{
-                font-size: 11px;
-                color: #94A3B8;
-            }}
-            QLabel#Colon {{
-                font-size: 13px;
-                font-weight: bold;
-                color: #64748B;
-            }}
-            QPushButton#SoftBlueBtn {{
-                background-color: #EFF6FF;
-                color: #2563EB;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                font-weight: 600;
-                outline: none;
-            }}
-            QPushButton#SoftBlueBtn:hover {{
-                background-color: #DBEAFE;
-            }}
-            QLabel#PomoTime {{
-                font-size: 16px;
-                font-weight: 700;
-                color: #0F172A;
-            }}
-            QProgressBar#PomoBar {{
-                background-color: #E2E8F0;
-                border: none;
-                border-radius: 2px;
-            }}
-            QProgressBar#PomoBar::chunk {{
-                background-color: #F97316;
-                border-radius: 2px;
-            }}
-            QPushButton#SoftOrangeBtn {{
-                background-color: #FFF7ED;
-                color: #EA580C;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                font-weight: 600;
-                outline: none;
-            }}
-            QPushButton#SoftOrangeBtn:hover {{
-                background-color: #FFEDD5;
-            }}
-            QPushButton#SoftTealBtn {{
-                background-color: #F0FDFA;
-                color: #0F766E;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                font-weight: 600;
-                outline: none;
-            }}
-            QPushButton#SoftTealBtn:hover {{
-                background-color: #CCFBF1;
-            }}
-            QSpinBox#PomoSpin {{
-                background-color: #FFFFFF;
-                color: #0F172A;
-                border: 1px solid #CBD5E1;
-                border-radius: 7px;
-                font-size: 12px;
-                padding: 0px;
-            }}
-            QSpinBox#PomoSpin:hover {{
-                border: 1px solid #94A3B8;
-            }}
-            QSpinBox#PomoSpin:focus {{
-                border: 1px solid #2563EB;
-            }}
-            QPushButton#SoftRedBtn {{
-                background-color: #FEF2F2;
-                color: #DC2626;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                font-weight: 600;
-                outline: none;
-            }}
-            QPushButton#SoftRedBtn:hover {{
-                background-color: #FEE2E2;
-            }}
-            QPushButton#PrimaryBtn {{
-                background-color: #2563EB;
-                color: #FFFFFF;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                font-weight: 500;
-                outline: none;
-            }}
-            QPushButton#PrimaryBtn:hover {{
-                background-color: #1D4ED8;
-            }}
-            QPushButton#PrimaryBtn:disabled {{
-                background-color: #CBD5E1;
-                color: #F8FAFC;
-            }}
-            QPushButton#MutedBtn {{
-                background-color: #E2E8F0;
-                color: #475569;
-                border: none;
-                border-radius: 9px;
-                font-size: 12px;
-                outline: none;
-            }}
-            QPushButton#MutedBtn:hover {{
-                background-color: #CBD5E1;
-                color: #0F172A;
-            }}
-            QPushButton#ChipBtn {{
-                background-color: #FFFFFF;
-                color: #475569;
-                border: 1px solid #E2E8F0;
-                border-radius: 7px;
-                font-size: 11px;
-                outline: none;
-            }}
-            QPushButton#ChipBtn:hover {{
-                background-color: #EFF6FF;
-                border: 1px solid #BFDBFE;
-                color: #2563EB;
-            }}
-            QPushButton#BackBtn {{
-                background-color: transparent;
-                color: #475569;
-                border: none;
-                border-radius: 6px;
-                font-size: 12px;
-                font-weight: 600;
-                padding: 0 3px;
-                outline: none;
-            }}
-            QPushButton#BackBtn:hover {{
-                color: #2563EB;
-                background-color: #EFF6FF;
-            }}
-            QPushButton#MiniLinkBtn {{
-                background-color: transparent;
-                color: #2563EB;
-                border: none;
-                border-radius: 4px;
-                font-size: 11px;
-                font-weight: 500;
-                padding: 0 3px;
-                outline: none;
-            }}
-            QPushButton#MiniLinkBtn:hover {{
-                background-color: #EFF6FF;
-            }}
-            QPushButton#MiniLinkBtn:disabled {{
-                color: #94A3B8;
-            }}
-            QPushButton#DangerItemBtn {{
-                background-color: #F8FAFC;
-                color: #DC2626;
-                border: 1px solid #FEE2E2;
-                border-radius: 10px;
-                font-size: 12px;
-                font-weight: 500;
-                outline: none;
-            }}
-            QPushButton#DangerItemBtn:hover {{
-                background-color: #FEF2F2;
-                border: 1px solid #FECACA;
-            }}
-            QSpinBox#TimeSpin {{
-                background-color: #FFFFFF;
-                color: #0F172A;
-                border: 1px solid #CBD5E1;
-                border-radius: 8px;
-                font-size: 13px;
-                padding: 0px;
-            }}
-            QSpinBox#TimeSpin:hover {{
-                border: 1px solid #94A3B8;
-            }}
-            QSpinBox#TimeSpin:focus {{
-                border: 1px solid #2563EB;
-            }}
-            QComboBox {{
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 8px;
-                padding: 0 22px 0 8px;
-                font-size: 12px;
-                color: #0F172A;
-            }}
-            QComboBox:focus {{
-                border: 1px solid #2563EB;
-            }}
-            QComboBox:disabled {{
-                background-color: #F1F5F9;
-                border: 1px solid #E2E8F0;
-                color: #94A3B8;
-            }}
-            QComboBox::drop-down {{
-                border: none;
-                width: 22px;
-                background: transparent;
-            }}
-            QComboBox::down-arrow {{
-                image: none;
-                border: none;
-                width: 0px;
-                height: 0px;
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: #FFFFFF;
-                border: 1px solid #E2E8F0;
-                border-radius: 8px;
-                padding: 3px;
-                outline: none;
-                selection-background-color: #EFF6FF;
-                selection-color: #2563EB;
-            }}
-            QLineEdit {{
-                background-color: #FFFFFF;
-                border: 1px solid #CBD5E1;
-                border-radius: 8px;
-                padding: 0 8px;
-                font-size: 12px;
-                color: #0F172A;
-            }}
-            QLineEdit:focus {{
-                border: 1px solid #2563EB;
-            }}
-            QLineEdit:disabled {{
-                background-color: #F1F5F9;
-                border: 1px solid #E2E8F0;
-                color: #94A3B8;
-            }}
-            """
-        )
-
 class SignalBridge(QtCore.QObject):
     """线程安全信号桥，将后台结果传回主线程刷新 UI。"""
 
@@ -1917,7 +664,7 @@ class DesktopWidgetApp:
         self.bridge.soundSignal.connect(self.sound.play)
 
         self.orb = FloatingOrb()
-        self.panel = UnifiedPanel(show_orb_row=self.tray_available)
+        self.panel = ControlCenterPanel(show_orb_row=self.tray_available)
         self.tray: QtWidgets.QSystemTrayIcon | None = None
 
         # 仅在番茄运行且悬浮球可见时启用轻量光点呼吸动画（空闲零开销）
@@ -1979,8 +726,8 @@ class DesktopWidgetApp:
         self.config["sound_enabled"] = self.sound.enabled
         self.config["circle_x"] = self.orb.x()
         self.config["circle_y"] = self.orb.y()
-        self.config["shutdown_hour"] = self.panel.spin_hour.value()
-        self.config["shutdown_minute"] = self.panel.spin_min.value()
+        self.config["shutdown_hour"] = self.panel.wheel_hour.value()
+        self.config["shutdown_minute"] = self.panel.wheel_min.value()
         self.config["battery_protect_enabled"] = self.panel.switch_battery.isChecked()
         self.config["idle_off_enabled"] = self.panel.switch_idle.isChecked()
         self.config["defer_fullscreen_enabled"] = self.panel.switch_fullscreen.isChecked()
@@ -2011,8 +758,9 @@ class DesktopWidgetApp:
             m = int(self.config.get("shutdown_minute", 30))
         except (TypeError, ValueError):
             h, m = 23, 30
-        self.panel.spin_hour.setValue(max(0, min(23, h)))
-        self.panel.spin_min.setValue(max(0, min(59, m)))
+        self.panel.wheel_hour.setValue(max(0, min(23, h)))
+        self.panel.wheel_min.setValue(max(0, min(59, m)))
+        self.panel.set_sd_preview_fn(self._format_sd_preview)
         pc = self.pomodoro.config
         for spin, val in (
             (self.panel.spin_pomo_focus, pc.focus_min),
@@ -2029,12 +777,10 @@ class DesktopWidgetApp:
     def _load_smart_controls(self) -> None:
         c = self.config
         sp = self.panel
-        mode = c.get("auto_rule_mode", "all")
-        idx = sp.combo_rule.findData(mode)
-        sp.combo_rule.setCurrentIndex(max(0, idx))
+        mode = str(c.get("auto_rule_mode", "all"))
+        sp.set_rule_mode(mode)
         sp.edit_ssids.setText(", ".join(c.get("auto_ssids", [])))
         sp.edit_exclude.setText(", ".join(c.get("auto_ssid_exclude", [])))
-        sp.set_wifi_config_visible(mode == "ssid_list")
         sp.set_rule_enabled(self.auto_enabled)
         sp.switch_battery.setCheckedSilent(bool(c.get("battery_protect_enabled", True)))
         sp.switch_idle.setCheckedSilent(bool(c.get("idle_off_enabled", True)))
@@ -2045,10 +791,8 @@ class DesktopWidgetApp:
     def _split_csv(text: str) -> list[str]:
         return [part.strip() for part in text.replace("，", ",").split(",") if part.strip()]
 
-    def _on_rule_mode_changed(self, index: int) -> None:
-        mode = self.panel.combo_rule.itemData(index) or "all"
-        self.config["auto_rule_mode"] = mode
-        self.panel.set_wifi_config_visible(mode == "ssid_list")
+    def _on_rule_mode_selected(self, mode: str) -> None:
+        self.config["auto_rule_mode"] = mode or "all"
         self._save_config()
         self.sound.play("tap")
         self._prev_auto_target_online = None  # 规则改变后允许立即重判
@@ -2059,7 +803,6 @@ class DesktopWidgetApp:
         self.config["auto_ssids"] = self._split_csv(self.panel.edit_ssids.text())
         self.config["auto_ssid_exclude"] = self._split_csv(self.panel.edit_exclude.text())
         self._save_config()
-        self.panel.set_hint("自动网络条件已保存")
         self.sound.play("tap")
         self._prev_auto_target_online = None
         self._wake_event.set()
@@ -2079,13 +822,15 @@ class DesktopWidgetApp:
 
         p = self.panel
         p.closed.connect(self.collapse_panel)
+        p.ruleModeSelected.connect(self._on_rule_mode_selected)
         p.wifiRuleSaved.connect(self._on_ssid_edit_finished)
         p.refreshDevicesRequested.connect(self._refresh_devices_async)
-        p.btn_open_hs.clicked.connect(lambda: self._trigger_hotspot(True))
-        p.btn_close_hs.clicked.connect(lambda: self._trigger_hotspot(False))
-        p.btn_set_sd.clicked.connect(self._on_schedule_shutdown)
-        p.btn_cancel_sd.clicked.connect(self._on_cancel_shutdown)
-        p.btn_pomo_toggle.clicked.connect(self._on_pomo_toggle)
+        p.shutdownConfirmed.connect(self._on_shutdown_confirmed)
+
+        p.switch_hotspot.toggled.connect(self._trigger_hotspot)
+        p.switch_shutdown.toggled.connect(self._on_shutdown_switch_toggled)
+        p.btn_pomo_quick.clicked.connect(self._on_pomo_toggle)
+        p.btn_pomo_main.clicked.connect(self._on_pomo_toggle)
         p.btn_pomo_skip.clicked.connect(self._on_pomo_skip)
         p.btn_pomo_reset.clicked.connect(self._on_pomo_reset)
         for spin in (p.spin_pomo_focus, p.spin_pomo_short, p.spin_pomo_long, p.spin_pomo_rounds):
@@ -2097,10 +842,6 @@ class DesktopWidgetApp:
         p.switch_sound.toggled.connect(self._on_sound_toggle)
         p.switch_show_orb.toggled.connect(self._on_show_orb_toggle)
         p.btn_exit.clicked.connect(self._on_exit_clicked)
-
-        p.combo_rule.currentIndexChanged.connect(self._on_rule_mode_changed)
-        p.edit_ssids.editingFinished.connect(self._on_ssid_edit_finished)
-        p.edit_exclude.editingFinished.connect(self._on_ssid_edit_finished)
         for switch, key in (
             (p.switch_battery, "battery_protect_enabled"),
             (p.switch_idle, "idle_off_enabled"),
@@ -2128,13 +869,14 @@ class DesktopWidgetApp:
         self.panel.switch_autostart.setCheckedSilent(is_autostart_enabled())
         self.panel.switch_sound.setCheckedSilent(self.sound.enabled)
         self._load_smart_controls()
+        self.panel.refresh_settings_summaries()
 
     def _show_settings_popup(self, global_pos: QtCore.QPoint) -> None:
         already_visible = self.is_expanded and self.panel.isVisible()
         self.is_expanded = True
         self._sync_settings_switches()
         self._sync_ui()
-        self.panel.show_at(global_pos, tab=1)
+        self.panel.show_at(global_pos, page=ControlCenterPanel.PAGE_HOME)
         if not already_visible:
             self.sound.play("tap")
         self._wake_event.set()
@@ -2220,20 +962,20 @@ class DesktopWidgetApp:
 
     def toggle_panel(self) -> None:
         if self.is_expanded and self.panel.isVisible():
-            if self.panel.current_tab() == 0:
+            if self.panel.current_page() == ControlCenterPanel.PAGE_HOME:
                 self.collapse_panel()
             else:
-                self.panel.set_tab(0)
+                self.panel.set_page(ControlCenterPanel.PAGE_HOME)
                 self.sound.play("tap")
         else:
             self.expand_panel()
 
-    def expand_panel(self, play_sound: bool = True, tab: int = 0) -> None:
+    def expand_panel(self, play_sound: bool = True, page: int = ControlCenterPanel.PAGE_HOME) -> None:
         already_visible = self.is_expanded and self.panel.isVisible()
         self.is_expanded = True
         self._sync_settings_switches()
         self._sync_ui()
-        self.panel.set_tab(tab)
+        self.panel.set_page(page)
         self._position_panel()
         self.panel.show()
         self.panel.raise_()
@@ -2273,8 +1015,6 @@ class DesktopWidgetApp:
         self._last_auto_attempt = 0.0
         self._save_config()
         msg = "已开启联网自动开热点" if checked else "已关闭联网自动开热点"
-        if self.panel.isVisible():
-            self.panel.set_hint(msg)
         self._set_message(msg)
         self._sync_ui()
 
@@ -2285,8 +1025,6 @@ class DesktopWidgetApp:
             self.panel.switch_autostart.setCheckedSilent(is_autostart_enabled())
         else:
             self.panel.switch_autostart.setCheckedSilent(checked)
-        if self.panel.isVisible():
-            self.panel.set_hint(msg)
         self._set_message(msg)
 
     def _trigger_hotspot(self, enable: bool) -> None:
@@ -2296,6 +1034,10 @@ class DesktopWidgetApp:
             return
 
         self.sound.play("tap")
+        with self._lock:
+            if self._hotspot_busy:
+                return
+            self._hotspot_busy = True
         self._manual_suppressed = not enable
         if enable:
             self._last_auto_off_reason = ""
@@ -2304,8 +1046,6 @@ class DesktopWidgetApp:
                 self._battery_low_active = False  # 手动开启豁免本次低电抑制
 
         def worker() -> None:
-            with self._lock:
-                self._hotspot_busy = True
             self.bridge.messageSignal.emit("正在开启热点..." if enable else "正在关闭热点...")
             res = set_hotspot(enable)
             with self._lock:
@@ -2325,9 +1065,34 @@ class DesktopWidgetApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _format_sd_preview(self, hour: int, minute: int) -> str:
+        now = datetime.now()
+        try:
+            target = compute_target_datetime(hour, minute, now)
+        except ValueError:
+            return ""
+        day_label = "今日" if target.date() == now.date() else "明日"
+        diff = max(0, int((target - now).total_seconds()))
+        hh, rem = divmod(diff, 3600)
+        mm = rem // 60
+        dur = f"{hh} 小时 {mm} 分后" if hh > 0 else f"{max(1, mm)} 分钟后"
+        return f"将在{day_label} {target.strftime('%H:%M')} 关机 · 约 {dur}"
+
+    def _on_shutdown_switch_toggled(self, checked: bool) -> None:
+        if checked:
+            self._on_schedule_shutdown()
+        else:
+            self._on_cancel_shutdown()
+
+    def _on_shutdown_confirmed(self, hour: int, minute: int) -> None:
+        self.panel.wheel_hour.setValue(hour)
+        self.panel.wheel_min.setValue(minute)
+        self._on_schedule_shutdown()
+        self.panel.set_page(ControlCenterPanel.PAGE_HOME)
+
     def _on_schedule_shutdown(self) -> None:
-        hour = self.panel.spin_hour.value()
-        minute = self.panel.spin_min.value()
+        hour = self.panel.wheel_hour.value()
+        minute = self.panel.wheel_min.value()
         try:
             target = compute_target_datetime(hour, minute)
         except ValueError as exc:
@@ -2687,31 +1452,58 @@ class DesktopWidgetApp:
 
         pm = self.pomodoro
         p = self.panel
-        p.lbl_pomo_time.setText(pm.format_mmss())
-        p.lbl_pomo_state.setText(pm.phase_label())
-        p.lbl_pomo_today.setText(f"今日 {pm.completed_today}")
-        p.pomo_bar.setValue(int(round(pm.progress() * 1000)) if pm.is_active() else 0)
-        p.btn_pomo_toggle.setText("暂停" if pm.running else ("继续" if pm.is_active() else "开始"))
+        mmss = pm.format_mmss()
+        prog = pm.progress() if pm.is_active() else 0.0
+        is_break = pm.phase in ("short_break", "long_break")
+
+        if not pm.is_active():
+            tile_sub = f"{pm.config.focus_min:02d}:00 · 准备开始"
+            tile_sub_c = "#94A3B8"
+            badge_bg, icon_c = "#E5E7EB", "#64748B"
+            prog_bg, prog_edge = "", ""
+            btn_bg, btn_hover, btn_fg = "#E5E7EB", "#D1D5DB", "#475569"
+            ring_accent, ring_text_c = "#F97316", "#64748B"
+            hero_bg, hero_hover = "#F97316", "#EA580C"
+            today_c = "#94A3B8"
+        elif is_break:
+            tile_sub = f"{'长休' if pm.phase == 'long_break' else '短休'} {mmss} ›" if pm.running else f"已暂停 · {mmss} ›"
+            tile_sub_c = "#0F766E" if pm.running else "#64748B"
+            badge_bg, icon_c = ("#14B8A6" if pm.running else "#94A3B8"), "#FFFFFF"
+            prog_bg = "#CCFBF1" if pm.running else "#E5E7EB"
+            prog_edge = "#14B8A6" if pm.running else "#94A3B8"
+            btn_bg, btn_hover, btn_fg = "#FFFFFF", "#F0FDFA", ("#0F766E" if pm.running else "#64748B")
+            ring_accent, ring_text_c = ("#14B8A6" if pm.running else "#94A3B8"), ("#0F766E" if pm.running else "#64748B")
+            hero_bg, hero_hover = ("#14B8A6" if pm.running else "#0D9488"), "#0F766E"
+            today_c = "#0F766E"
+        else:
+            tile_sub = f"专注 {mmss} · {pm.round_index}/{pm.config.rounds_before_long} ›" if pm.running else f"已暂停 · {mmss} ›"
+            tile_sub_c = "#EA580C" if pm.running else "#64748B"
+            badge_bg, icon_c = ("#F97316" if pm.running else "#94A3B8"), "#FFFFFF"
+            prog_bg = "#FFEDD5" if pm.running else "#E5E7EB"
+            prog_edge = "#FB923C" if pm.running else "#94A3B8"
+            btn_bg, btn_hover, btn_fg = "#FFFFFF", "#FFF7ED", ("#EA580C" if pm.running else "#64748B")
+            ring_accent, ring_text_c = ("#F97316" if pm.running else "#94A3B8"), ("#EA580C" if pm.running else "#64748B")
+            hero_bg, hero_hover = ("#F97316" if pm.running else "#EA580C"), "#EA580C"
+            today_c = "#EA580C"
+
+        p.tile_pomo.set_visual(
+            bg="#F4F5F7",
+            badge_bg=badge_bg,
+            icon_color=icon_c,
+            sub_text=tile_sub,
+            sub_color=tile_sub_c,
+            sub_bold=pm.is_active(),
+            progress=prog,
+            progress_bg=prog_bg,
+            progress_edge=prog_edge,
+        )
+        p.btn_pomo_quick.set_visual(_draw_pause if pm.running else _draw_play, btn_bg, btn_hover, btn_fg)
+        p.btn_pomo_main.set_visual(_draw_pause if pm.running else _draw_play, hero_bg, hero_hover, "#FFFFFF")
         p.btn_pomo_skip.setEnabled(pm.is_active())
         p.btn_pomo_reset.setEnabled(pm.is_active())
-
-        style_key = (pm.phase, pm.running)
-        if style_key != self._pomo_style_key:
-            self._pomo_style_key = style_key
-            if pm.phase in ("short_break", "long_break"):
-                btn_obj, bar_hex, state_hex = "SoftTealBtn", "#14B8A6", "#0F766E"
-            elif pm.phase == "focus" and pm.running:
-                btn_obj, bar_hex, state_hex = "SoftOrangeBtn", "#F97316", "#EA580C"
-            else:
-                btn_obj, bar_hex, state_hex = "SoftOrangeBtn", "#94A3B8", "#64748B"
-            p.btn_pomo_toggle.setObjectName(btn_obj)
-            p.btn_pomo_toggle.style().unpolish(p.btn_pomo_toggle)
-            p.btn_pomo_toggle.style().polish(p.btn_pomo_toggle)
-            p.pomo_bar.setStyleSheet(
-                f"QProgressBar#PomoBar {{ background-color: #E2E8F0; border: none; border-radius: 2px; }}"
-                f"QProgressBar#PomoBar::chunk {{ background-color: {bar_hex}; border-radius: 2px; }}"
-            )
-            p.lbl_pomo_state.setStyleSheet(f"color: {state_hex}; font-size: 11px;")
+        p.lbl_pomo_today.setText(f"今日 {pm.completed_today}")
+        p.lbl_pomo_today.setStyleSheet(f"color: {today_c}; font-size: 11px; font-weight: 500; padding-right: 2px;")
+        p.pomo_ring.set_state(prog, mmss, pm.phase_label(), ring_accent, ring_text_c, pm.running)
 
         need_anim = pm.running and self.show_orb and self.orb.isVisible()
         if need_anim and not self._orb_anim_timer.isActive():
@@ -2736,7 +1528,6 @@ class DesktopWidgetApp:
             pulse_phase=self._pulse_phase,
         )
 
-        # 更新顶栏简洁状态
         net_text = "已联网" if self.internet_online else "未联网"
         hs_map = {
             "On": "热点已开启",
@@ -2745,51 +1536,46 @@ class DesktopWidgetApp:
             "Unknown": "热点未知",
         }
         hs_text = hs_map.get(self.hotspot_state, "热点未知")
-        self.panel.lbl_status.setText(f"{net_text} · {hs_text}")
 
-        if self.hotspot_state == "On":
-            dot_color = "#10B981"
-        elif self.internet_online:
-            dot_color = "#3B82F6"
+        # 极简顶栏提示（仅异常/策略触发时显示，平时安静留白）
+        if self.shutdown_target is not None and self._shutdown_defer_count > 0:
+            self.panel.set_home_alert(f"关机已顺延 {self._shutdown_defer_count} 次", "amber")
+        elif self._battery_low_active and self.auto_enabled and self.config.get("battery_protect_enabled", True):
+            self.panel.set_home_alert("低电保护中", "amber")
+        elif not self.internet_online:
+            self.panel.set_home_alert("未联网", "slate")
+        elif self._last_auto_off_reason:
+            self.panel.set_home_alert(self._last_auto_off_reason, "slate")
         else:
-            dot_color = "#94A3B8"
-        self.panel.dot_net.setStyleSheet(f"color: {dot_color}; font-size: 9px;")
+            self.panel.set_home_alert("")
 
-        # 顶栏设备数胶囊（唯一显示位置，点击查看连接设备详情）
-        if self.hotspot_state == "On" and self.hotspot_clients > 0:
-            self.panel.lbl_badge.setText(f"{self.hotspot_clients} 台设备")
-            self.panel.lbl_badge.show()
+        # 热点横条
+        hs_on = self.hotspot_state == "On"
+        if not self._hotspot_busy:
+            self.panel.switch_hotspot.setCheckedSilent(hs_on)
+        if hs_on:
+            hs_sub = f"{self.hotspot_clients} 台设备已连接 ›" if self.hotspot_clients > 0 else "暂无设备 ›"
+            self.panel.tile_hotspot.set_visual("#ECFDF5", "#10B981", "#FFFFFF", hs_sub, "#059669", True)
         else:
-            self.panel.lbl_badge.hide()
+            hs_sub = "切换中..." if self.hotspot_state == "InTransition" else (self._build_hs_info_text() or "未开启")
+            self.panel.tile_hotspot.set_visual("#F4F5F7", "#E5E7EB", "#64748B", hs_sub, "#94A3B8", False)
 
         self.panel.set_devices(
-            list(self.hotspot_clients_detail) if self.hotspot_state == "On" else [],
-            self.hotspot_state == "On",
+            list(self.hotspot_clients_detail) if hs_on else [],
+            hs_on,
         )
 
-        # 仅在有非重复策略提示时显示在“移动热点”右侧
-        hs_info = self._build_hs_info_text()
-        if hs_info:
-            self.panel.lbl_hs_info.setText(hs_info)
-            self.panel.lbl_hs_info.show()
-        else:
-            self.panel.lbl_hs_info.hide()
-
-        # 更新关机倒计时
-        if self.shutdown_target is not None:
+        # 定时关机横条
+        has_sd = self.shutdown_target is not None
+        self.panel.switch_shutdown.setCheckedSilent(has_sd)
+        if has_sd and self.shutdown_target is not None:
             day_label = "今日" if self.shutdown_target.date() == now.date() else "明日"
             rem = format_remaining(self.shutdown_target, now)
-            if self._shutdown_defer_count:
-                self.panel.lbl_shutdown.setText(f"已顺延 {self._shutdown_defer_count} 次 · 剩余 {rem}")
-            else:
-                self.panel.lbl_shutdown.setText(
-                    f"{day_label} {self.shutdown_target.strftime('%H:%M')} · 剩余 {rem}"
-                )
-            self.panel.lbl_shutdown.setStyleSheet("color: #D97706; font-size: 11px;")
+            sd_sub = f"{self.shutdown_target.strftime('%H:%M')} · 剩 {rem[:5]} ›"
+            self.panel.tile_shutdown.set_visual("#EFF6FF", "#3B82F6", "#FFFFFF", sd_sub, "#2563EB", True)
             tooltip = f"{net_text} · {hs_text}\n将在 {day_label} {self.shutdown_target.strftime('%H:%M')} 关机（剩余 {rem}）"
         else:
-            self.panel.lbl_shutdown.setText("未设定")
-            self.panel.lbl_shutdown.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            self.panel.tile_shutdown.set_visual("#F4F5F7", "#E5E7EB", "#64748B", "未设定", "#94A3B8", False)
             tooltip = f"{net_text} · {hs_text}"
 
         # 更新系统托盘图标与悬停提示
